@@ -47,10 +47,14 @@ var (
 	helpStyle = lipgloss.NewStyle().
 			Foreground(lipgloss.Color("243"))
 
-	checkboxOn  = lipgloss.NewStyle().Foreground(lipgloss.Color("46")).Render("[x]")
-	checkboxOff = lipgloss.NewStyle().Foreground(lipgloss.Color("243")).Render("[ ]")
+	checkboxOnStyle  = lipgloss.NewStyle().Foreground(lipgloss.Color("46"))
+	checkboxOffStyle = lipgloss.NewStyle().Foreground(lipgloss.Color("243"))
 
 	cursorStyle = lipgloss.NewStyle().Foreground(lipgloss.Color("205")).Bold(true)
+
+	cursorRowBg = lipgloss.Color("240")
+
+	dotStyle = lipgloss.NewStyle().Foreground(lipgloss.Color("238"))
 
 	modEditorTitle = lipgloss.NewStyle().
 			Bold(true).
@@ -77,6 +81,14 @@ var (
 	loadingStyle = lipgloss.NewStyle().
 			Foreground(lipgloss.Color("226"))
 )
+
+// bgIf adds the cursor row background to a style when the row is under the cursor.
+func bgIf(s lipgloss.Style, cursor bool) lipgloss.Style {
+	if cursor {
+		return s.Background(cursorRowBg)
+	}
+	return s
+}
 
 // -- Views --
 
@@ -675,10 +687,51 @@ func (m Model) viewMainView() string {
 	return b.String()
 }
 
+// dotLeaderLine builds a line with the name on the left, price on the right,
+// and dot leaders filling the gap between them for readability.
+// prefix is the already-rendered cursor+checkbox string, prefixLen is its
+// visible character width (excluding ANSI codes). When isCursor is true,
+// the background color is applied to every segment so the highlight spans
+// the full row without being broken by inner ANSI resets.
+func dotLeaderLine(prefix string, prefixLen int, name, price string, priceLen, totalWidth int, isCursor bool) string {
+	bgPlain := lipgloss.NewStyle()
+	if isCursor {
+		bgPlain = bgPlain.Background(cursorRowBg)
+	}
+
+	// We want: prefix + " " + name + " " + dots + " " + price + trailing_padding
+	usedWidth := prefixLen + 1 + len(name) + 1 + 1 + priceLen
+	dotCount := totalWidth - usedWidth
+	if dotCount < 2 {
+		// Not enough room for dots — fall back to simple space separation
+		sp := " "
+		if isCursor {
+			sp = bgPlain.Render(" ")
+		}
+		return prefix + sp + bgPlain.Render(name) + sp + price
+	}
+
+	dots := bgIf(dotStyle, isCursor).Render(strings.Repeat(".", dotCount))
+	sp := " "
+	if isCursor {
+		sp = bgPlain.Render(" ")
+	}
+	line := prefix + sp + bgPlain.Render(name) + sp + dots + sp + price
+
+	// Pad with trailing spaces so background highlight covers the full row width
+	visibleWidth := prefixLen + 1 + len(name) + 1 + dotCount + 1 + priceLen
+	if visibleWidth < totalWidth {
+		line += bgPlain.Render(strings.Repeat(" ", totalWidth-visibleWidth))
+	}
+	return line
+}
+
 func (m Model) renderMainLine(item listItem, isCursor bool, totals models.PriceResult) string {
 	cursor := "  "
 	if isCursor {
-		cursor = cursorStyle.Render("> ")
+		cursor = bgIf(cursorStyle, true).Render("> ")
+	} else {
+		cursor = "  "
 	}
 
 	switch item.Type {
@@ -689,22 +742,25 @@ func (m Model) renderMainLine(item listItem, isCursor bool, totals models.PriceR
 
 	case itemTypeGem:
 		g := m.gems[item.GemIdx]
-		cb := checkboxOff
+		cb := bgIf(checkboxOffStyle, isCursor).Render("[ ]")
 		if g.Included {
-			cb = checkboxOn
+			cb = bgIf(checkboxOnStyle, isCursor).Render("[x]")
 		}
 		name := fmt.Sprintf("%s (%d/%d)", g.Name, g.Level, g.Quality)
-		price := "N/A"
+		priceText := "N/A"
 		if g.Priced {
-			price = priceStyle.Render(pricer.FormatPrice(g.Price, m.divinePrice))
+			priceText = pricer.FormatPrice(g.Price, m.divinePrice)
 		} else if g.PriceError != "" {
-			price = errorStyle.Render(g.PriceError)
+			priceText = g.PriceError
 		}
-		nameWidth := m.width - 20
-		if nameWidth < 30 {
-			nameWidth = 30
+		price := bgIf(lipgloss.NewStyle(), isCursor).Render(priceText)
+		if g.Priced {
+			price = bgIf(priceStyle, isCursor).Render(priceText)
+		} else if g.PriceError != "" {
+			price = bgIf(errorStyle, isCursor).Render(priceText)
 		}
-		return fmt.Sprintf("%s%s %-*s %s", cursor, cb, nameWidth, name, price)
+		// cursor "  " or "> " = 2 visible chars, checkbox "[x]" = 3
+		return dotLeaderLine(cursor+cb, 5, name, price, len(priceText), m.width, isCursor)
 
 	case itemTypeUniqueHeader:
 		sub := pricer.FormatPrice(totals.UniqueTotal, m.divinePrice)
@@ -713,22 +769,24 @@ func (m Model) renderMainLine(item listItem, isCursor bool, totals models.PriceR
 
 	case itemTypeUnique:
 		u := m.uniques[item.ItemIdx]
-		cb := checkboxOff
+		cb := bgIf(checkboxOffStyle, isCursor).Render("[ ]")
 		if u.Included {
-			cb = checkboxOn
+			cb = bgIf(checkboxOnStyle, isCursor).Render("[x]")
 		}
 		name := fmt.Sprintf("%s (%s)", u.Name, u.Slot)
-		price := "N/A"
+		priceText := "N/A"
 		if u.Priced {
-			price = priceStyle.Render(pricer.FormatPrice(u.PriceMin, m.divinePrice))
+			priceText = pricer.FormatPrice(u.PriceMin, m.divinePrice)
 		} else if u.PriceError != "" {
-			price = errorStyle.Render(u.PriceError)
+			priceText = u.PriceError
 		}
-		nameWidth := m.width - 20
-		if nameWidth < 30 {
-			nameWidth = 30
+		price := bgIf(lipgloss.NewStyle(), isCursor).Render(priceText)
+		if u.Priced {
+			price = bgIf(priceStyle, isCursor).Render(priceText)
+		} else if u.PriceError != "" {
+			price = bgIf(errorStyle, isCursor).Render(priceText)
 		}
-		return fmt.Sprintf("%s%s %-*s %s", cursor, cb, nameWidth, name, price)
+		return dotLeaderLine(cursor+cb, 5, name, price, len(priceText), m.width, isCursor)
 
 	case itemTypeRareHeader:
 		sub := pricer.FormatPriceRange(totals.RareMinTotal, totals.RareMaxTotal, m.divinePrice)
@@ -737,22 +795,24 @@ func (m Model) renderMainLine(item listItem, isCursor bool, totals models.PriceR
 
 	case itemTypeRare:
 		r := m.rares[item.ItemIdx]
-		cb := checkboxOff
+		cb := bgIf(checkboxOffStyle, isCursor).Render("[ ]")
 		if r.Included {
-			cb = checkboxOn
+			cb = bgIf(checkboxOnStyle, isCursor).Render("[x]")
 		}
 		name := fmt.Sprintf("%s (%s)", r.BaseType, r.Slot)
-		price := "N/A"
+		priceText := "N/A"
 		if r.Priced {
-			price = priceStyle.Render(pricer.FormatPriceRange(r.PriceMin, r.PriceMax, m.divinePrice))
+			priceText = pricer.FormatPriceRange(r.PriceMin, r.PriceMax, m.divinePrice)
 		} else if r.PriceError != "" {
-			price = errorStyle.Render(r.PriceError)
+			priceText = r.PriceError
 		}
-		nameWidth := m.width - 20
-		if nameWidth < 30 {
-			nameWidth = 30
+		price := bgIf(lipgloss.NewStyle(), isCursor).Render(priceText)
+		if r.Priced {
+			price = bgIf(priceStyle, isCursor).Render(priceText)
+		} else if r.PriceError != "" {
+			price = bgIf(errorStyle, isCursor).Render(priceText)
 		}
-		return fmt.Sprintf("%s%s %-*s %s", cursor, cb, nameWidth, name, price)
+		return dotLeaderLine(cursor+cb, 5, name, price, len(priceText), m.width, isCursor)
 	}
 
 	return ""

@@ -125,10 +125,10 @@ func (m Model) viewModEditor() string {
 		if m.modCursor == -1 {
 			cursor = cursorStyle.Render("> ")
 		}
-		cb := checkboxOff
+		cb := checkboxOffStyle.Render("[ ]")
 		style := modDisabledStyle
 		if rare.BaseTypeEnabled {
-			cb = checkboxOn
+			cb = checkboxOnStyle.Render("[x]")
 			style = modEnabledStyle
 		}
 		b.WriteString(fmt.Sprintf("  %s%s %s\n", cursor, cb, style.Render(rare.BaseType)))
@@ -150,10 +150,10 @@ func (m Model) viewModEditor() string {
 			cursor = cursorStyle.Render("> ")
 		}
 
-		cb := checkboxOff
+		cb := checkboxOffStyle.Render("[ ]")
 		style := modDisabledStyle
 		if mod.Enabled {
-			cb = checkboxOn
+			cb = checkboxOnStyle.Render("[x]")
 			style = modEnabledStyle
 		}
 
