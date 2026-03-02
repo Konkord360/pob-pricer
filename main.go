@@ -6,8 +6,10 @@ import (
 	"io"
 	"os"
 	"strings"
+	"time"
 
 	tea "github.com/charmbracelet/bubbletea"
+	"github.com/konrad/pob-pricer/internal/cache"
 	"github.com/konrad/pob-pricer/internal/models"
 	"github.com/konrad/pob-pricer/internal/pob"
 	"github.com/konrad/pob-pricer/internal/pricer"
@@ -18,6 +20,8 @@ import (
 func main() {
 	leagueFlag := flag.String("league", "", "League name (auto-detected if not specified)")
 	minValueFlag := flag.Int("min-value", 80, "Minimum value multiplier for rare item mod matching (0-100)")
+	cacheTTLFlag := flag.Int("cache-ttl", 60, "Cache TTL in minutes for trade API results (0 to disable)")
+	noCacheFlag := flag.Bool("no-cache", false, "Disable trade API result caching")
 	flag.Parse()
 
 	// Get PoB code from argument or stdin
@@ -94,6 +98,18 @@ func main() {
 	// Initialize pricer
 	p := pricer.New(league)
 	p.MinValueMult = float64(*minValueFlag) / 100.0
+
+	// Set up disk cache for trade API results
+	if !*noCacheFlag && *cacheTTLFlag > 0 {
+		ttl := time.Duration(*cacheTTLFlag) * time.Minute
+		dc, err := cache.New("", ttl)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "Warning: failed to initialize cache: %v\n", err)
+		} else {
+			p.TradeClient.SetCache(dc)
+			fmt.Fprintf(os.Stderr, "Trade cache enabled (TTL: %dm, dir: %s)\n", *cacheTTLFlag, dc.Dir())
+		}
+	}
 
 	fmt.Fprintln(os.Stderr, "Fetching pricing data...")
 	err = p.Init(func(msg string) {

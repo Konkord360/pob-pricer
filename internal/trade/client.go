@@ -10,6 +10,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/konrad/pob-pricer/internal/cache"
 	"github.com/konrad/pob-pricer/internal/models"
 )
 
@@ -20,19 +21,38 @@ const (
 
 // Client is a PoE Trade API client.
 type Client struct {
-	httpClient  *http.Client
-	rateLimiter *RateLimiter
-	league      string
-	statMatcher *StatMatcher
+	httpClient   *http.Client
+	rateLimiter  *RateLimiter
+	league       string
+	statMatcher  *StatMatcher
+	cache        *cache.DiskCache
+	searchStatus string // "securable" (instant buyout) or "any"
 }
 
 // NewClient creates a new PoE Trade API client.
 func NewClient(league string) *Client {
 	return &Client{
-		httpClient:  &http.Client{Timeout: 30 * time.Second},
-		rateLimiter: NewRateLimiter(),
-		league:      league,
+		httpClient:   &http.Client{Timeout: 30 * time.Second},
+		rateLimiter:  NewRateLimiter(),
+		league:       league,
+		searchStatus: "securable",
 	}
+}
+
+// SetCache sets the disk cache for trade API results.
+func (c *Client) SetCache(dc *cache.DiskCache) {
+	c.cache = dc
+}
+
+// SetSearchStatus sets the trade search status filter.
+// Use "securable" for instant buyout only, or "any" for all listings.
+func (c *Client) SetSearchStatus(status string) {
+	c.searchStatus = status
+}
+
+// GetSearchStatus returns the current trade search status filter.
+func (c *Client) GetSearchStatus() string {
+	return c.searchStatus
 }
 
 // -- League detection --
@@ -179,8 +199,9 @@ type StatValue struct {
 }
 
 type SearchFilters struct {
-	TypeFilters *TypeFilters `json:"type_filters,omitempty"`
-	MiscFilters *MiscFilters `json:"misc_filters,omitempty"`
+	TypeFilters  *TypeFilters  `json:"type_filters,omitempty"`
+	MiscFilters  *MiscFilters  `json:"misc_filters,omitempty"`
+	TradeFilters *TradeFilters `json:"trade_filters,omitempty"`
 }
 
 type TypeFilters struct {
@@ -202,6 +223,14 @@ type MiscFilters struct {
 
 type MiscFilterValues struct {
 	Corrupted *FilterOption `json:"corrupted,omitempty"`
+}
+
+type TradeFilters struct {
+	Filters TradeFilterValues `json:"filters"`
+}
+
+type TradeFilterValues struct {
+	SaleType *FilterOption `json:"sale_type,omitempty"`
 }
 
 // SearchResponse is the response from a trade search.
@@ -240,11 +269,49 @@ type ItemInfo struct {
 
 // SearchRareItem searches for a rare item on the trade site based on its mods.
 // minValueMult is the multiplier for minimum mod values (e.g. 0.8 = 80% of the item's values).
-func (c *Client) SearchRareItem(item models.Item, minValueMult float64) (minPrice, maxPrice float64, err error) {
+// Returns the min/max price in chaos, the trade URL for the search, whether the result was cached, and any error.
+func (c *Client) SearchRareItem(item models.Item, minValueMult float64) (minPrice, maxPrice float64, tradeURL string, cacheHit bool, err error) {
 	if c.statMatcher == nil {
-		return 0, 0, fmt.Errorf("stat matcher not loaded, call LoadStats first")
+		return 0, 0, "", false, fmt.Errorf("stat matcher not loaded, call LoadStats first")
 	}
 
+	// Build the query
+	query, err := c.buildRareQuery(item, minValueMult)
+	if err != nil {
+		return 0, 0, "", false, err
+	}
+
+	// Serialize query for cache key
+	queryJSON, err := json.Marshal(query)
+	if err != nil {
+		return 0, 0, "", false, fmt.Errorf("marshal query: %w", err)
+	}
+
+	// Check cache
+	if c.cache != nil {
+		cacheKey := cache.Key(queryJSON)
+		if cached := c.cache.Get(cacheKey); cached != nil {
+			return cached.MinPrice, cached.MaxPrice, cached.TradeURL, true, nil
+		}
+	}
+
+	// Execute search against the trade API
+	minPrice, maxPrice, tradeURL, err = c.executeSearch(query, queryJSON)
+	if err != nil {
+		return 0, 0, "", false, err
+	}
+
+	// Store in cache
+	if c.cache != nil {
+		cacheKey := cache.Key(queryJSON)
+		_ = c.cache.Put(cacheKey, minPrice, maxPrice, tradeURL)
+	}
+
+	return minPrice, maxPrice, tradeURL, false, nil
+}
+
+// buildRareQuery constructs the trade search query for a rare item.
+func (c *Client) buildRareQuery(item models.Item, minValueMult float64) (SearchQuery, error) {
 	// Build stat filters from enabled mods
 	var statFilters []StatFilter
 	for _, mod := range item.Mods {
@@ -277,23 +344,27 @@ func (c *Client) SearchRareItem(item models.Item, minValueMult float64) (minPric
 	}
 
 	if len(statFilters) == 0 {
-		return 0, 0, fmt.Errorf("no mods matched for trade search")
+		return SearchQuery{}, fmt.Errorf("no mods matched for trade search")
 	}
 
 	query := SearchQuery{
 		Query: SearchQueryBody{
-			Status: SearchStatus{Option: "online"},
+			Status: SearchStatus{Option: c.searchStatus},
 			Stats: []StatGroup{
 				{
 					Type:    "and",
 					Filters: statFilters,
 				},
 			},
-			Type: item.BaseType,
 			Filters: SearchFilters{
 				TypeFilters: &TypeFilters{
 					Filters: TypeFilterValues{
 						Rarity: &FilterOption{Option: "nonunique"},
+					},
+				},
+				TradeFilters: &TradeFilters{
+					Filters: TradeFilterValues{
+						SaleType: &FilterOption{Option: "priced"},
 					},
 				},
 			},
@@ -301,18 +372,23 @@ func (c *Client) SearchRareItem(item models.Item, minValueMult float64) (minPric
 		Sort: map[string]string{"price": "asc"},
 	}
 
-	// Execute search
+	// Only include base type in search if enabled
+	if item.BaseTypeEnabled {
+		query.Query.Type = item.BaseType
+	}
+
+	return query, nil
+}
+
+// executeSearch sends the query to the trade API and fetches prices.
+func (c *Client) executeSearch(query SearchQuery, jsonBody []byte) (minPrice, maxPrice float64, tradeURL string, err error) {
 	c.rateLimiter.Wait()
 
 	searchURL := fmt.Sprintf("%s/api/trade/search/%s", tradeBaseURL, c.league)
-	jsonBody, err := json.Marshal(query)
-	if err != nil {
-		return 0, 0, fmt.Errorf("marshal query: %w", err)
-	}
 
 	req, err := http.NewRequest("POST", searchURL, bytes.NewReader(jsonBody))
 	if err != nil {
-		return 0, 0, fmt.Errorf("create request: %w", err)
+		return 0, 0, "", fmt.Errorf("create request: %w", err)
 	}
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("User-Agent", userAgent)
@@ -320,7 +396,7 @@ func (c *Client) SearchRareItem(item models.Item, minValueMult float64) (minPric
 
 	resp, err := c.httpClient.Do(req)
 	if err != nil {
-		return 0, 0, fmt.Errorf("search request: %w", err)
+		return 0, 0, "", fmt.Errorf("search request: %w", err)
 	}
 	defer resp.Body.Close()
 
@@ -328,32 +404,36 @@ func (c *Client) SearchRareItem(item models.Item, minValueMult float64) (minPric
 
 	if resp.StatusCode == 429 {
 		retryAfter := c.rateLimiter.HandleRetryAfter(resp.Header)
-		return 0, 0, fmt.Errorf("rate limited, retry after %s", retryAfter)
+		return 0, 0, "", fmt.Errorf("rate limited, retry after %s", retryAfter)
 	}
 
 	if resp.StatusCode != http.StatusOK {
 		body, _ := io.ReadAll(resp.Body)
-		return 0, 0, fmt.Errorf("search HTTP %d: %s", resp.StatusCode, string(body))
+		return 0, 0, "", fmt.Errorf("search HTTP %d: %s", resp.StatusCode, string(body))
 	}
 
 	var searchResp SearchResponse
 	body, err := io.ReadAll(resp.Body)
 	if err != nil {
-		return 0, 0, fmt.Errorf("read search response: %w", err)
+		return 0, 0, "", fmt.Errorf("read search response: %w", err)
 	}
 	if err := json.Unmarshal(body, &searchResp); err != nil {
-		return 0, 0, fmt.Errorf("parse search response: %w", err)
+		return 0, 0, "", fmt.Errorf("parse search response: %w", err)
 	}
 
 	if len(searchResp.Result) == 0 {
-		return 0, 0, fmt.Errorf("no results found")
+		return 0, 0, "", fmt.Errorf("no results found")
 	}
+
+	// Build trade URL
+	tradeURL = fmt.Sprintf("https://www.pathofexile.com/trade/search/%s/%s", c.league, searchResp.ID)
 
 	// Fetch first few results for price range
 	fetchCount := min(5, len(searchResp.Result))
 	ids := strings.Join(searchResp.Result[:fetchCount], ",")
 
-	return c.fetchPrices(ids, searchResp.ID)
+	minPrice, maxPrice, err = c.fetchPrices(ids, searchResp.ID)
+	return minPrice, maxPrice, tradeURL, err
 }
 
 // fetchPrices fetches item details and extracts a price range.

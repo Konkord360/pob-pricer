@@ -101,11 +101,16 @@ func (p *Pricer) PriceGems(gems []models.Gem) []models.Gem {
 	result := make([]models.Gem, len(gems))
 	copy(result, gems)
 
+	leagueSlug := LeagueSlug(p.League)
+
 	for i := range result {
-		price, found := ninja.FindGemPrice(p.gemItems, result[i].Name, result[i].Level, result[i].Quality)
+		price, detailsID, found := ninja.FindGemPrice(p.gemItems, result[i].Name, result[i].SearchLevel, result[i].SearchQuality)
 		if found {
 			result[i].Price = price
 			result[i].Priced = true
+			if detailsID != "" {
+				result[i].TradeURL = fmt.Sprintf("https://poe.ninja/poe1/economy/%s/skill-gems/%s", leagueSlug, detailsID)
+			}
 		} else {
 			result[i].PriceError = "not found on poe.ninja"
 		}
@@ -114,18 +119,40 @@ func (p *Pricer) PriceGems(gems []models.Gem) []models.Gem {
 	return result
 }
 
+// PriceGem prices a single gem using poe.ninja data (used by the TUI gem editor for re-search).
+func (p *Pricer) PriceGem(gem *models.Gem) {
+	leagueSlug := LeagueSlug(p.League)
+	price, detailsID, found := ninja.FindGemPrice(p.gemItems, gem.Name, gem.SearchLevel, gem.SearchQuality)
+	if found {
+		gem.Price = price
+		gem.Priced = true
+		gem.PriceError = ""
+		if detailsID != "" {
+			gem.TradeURL = fmt.Sprintf("https://poe.ninja/poe1/economy/%s/skill-gems/%s", leagueSlug, detailsID)
+		}
+	} else {
+		gem.PriceError = fmt.Sprintf("not found on poe.ninja for %d/%d", gem.SearchLevel, gem.SearchQuality)
+		gem.Priced = false
+	}
+}
+
 // PriceUniques prices all unique items using poe.ninja data.
 func (p *Pricer) PriceUniques(items []models.Item) []models.Item {
 	result := make([]models.Item, len(items))
 	copy(result, items)
 
+	leagueSlug := LeagueSlug(p.League)
+
 	for i := range result {
-		price, found := ninja.FindUniquePrice(p.uniqueItems, result[i].Name, result[i].BaseType)
+		price, detailsID, categorySlug, found := ninja.FindUniquePrice(p.uniqueItems, result[i].Name, result[i].BaseType)
 		if found {
 			result[i].PriceMin = price
 			result[i].PriceMax = price
 			result[i].PriceCurrency = "chaos"
 			result[i].Priced = true
+			if detailsID != "" && categorySlug != "" {
+				result[i].TradeURL = fmt.Sprintf("https://poe.ninja/poe1/economy/%s/%s/%s", leagueSlug, categorySlug, detailsID)
+			}
 		} else {
 			result[i].PriceError = "not found on poe.ninja"
 		}
@@ -136,7 +163,7 @@ func (p *Pricer) PriceUniques(items []models.Item) []models.Item {
 
 // PriceRare prices a single rare item using the trade API.
 func (p *Pricer) PriceRare(item *models.Item) {
-	minP, maxP, err := p.TradeClient.SearchRareItem(*item, p.MinValueMult)
+	minP, maxP, tradeURL, _, err := p.TradeClient.SearchRareItem(*item, p.MinValueMult)
 	if err != nil {
 		item.PriceError = err.Error()
 		item.Priced = false
@@ -146,6 +173,7 @@ func (p *Pricer) PriceRare(item *models.Item) {
 	item.PriceMax = maxP
 	item.PriceCurrency = "chaos"
 	item.Priced = true
+	item.TradeURL = tradeURL
 }
 
 // PriceRares prices all rare items using the trade API (sequentially due to rate limits).
@@ -155,11 +183,22 @@ func (p *Pricer) PriceRares(items []models.Item, statusCb StatusCallback) []mode
 
 	for i := range result {
 		statusCb(fmt.Sprintf("Searching trade for: %s (%s)...", result[i].BaseType, result[i].Slot))
-		p.PriceRare(&result[i])
-		if result[i].Priced {
-			statusCb(fmt.Sprintf("  -> %.0f-%.0fc", result[i].PriceMin, result[i].PriceMax))
+		minP, maxP, tradeURL, cached, err := p.TradeClient.SearchRareItem(result[i], p.MinValueMult)
+		if err != nil {
+			result[i].PriceError = err.Error()
+			result[i].Priced = false
+			statusCb(fmt.Sprintf("  -> %s", err.Error()))
 		} else {
-			statusCb(fmt.Sprintf("  -> %s", result[i].PriceError))
+			result[i].PriceMin = minP
+			result[i].PriceMax = maxP
+			result[i].PriceCurrency = "chaos"
+			result[i].Priced = true
+			result[i].TradeURL = tradeURL
+			tag := ""
+			if cached {
+				tag = " (cached)"
+			}
+			statusCb(fmt.Sprintf("  -> %.0f-%.0fc%s", minP, maxP, tag))
 		}
 	}
 
@@ -250,8 +289,8 @@ func FormatPriceRange(minPrice, maxPrice float64, divinePrice float64) string {
 		return "N/A"
 	}
 
-	minStr := formatShortPrice(minPrice)
-	maxStr := formatShortPrice(maxPrice)
+	minStr := formatShortPrice(minPrice, divinePrice)
+	maxStr := formatShortPrice(maxPrice, divinePrice)
 
 	if minPrice == maxPrice || (maxPrice-minPrice)/maxPrice < 0.1 {
 		return fmt.Sprintf("~%s", minStr)
@@ -259,11 +298,20 @@ func FormatPriceRange(minPrice, maxPrice float64, divinePrice float64) string {
 	return fmt.Sprintf("~%s-%s", minStr, maxStr)
 }
 
-func formatShortPrice(chaos float64) string {
-	if chaos >= 1000 {
-		return fmt.Sprintf("%.1fk", chaos/1000)
+func formatShortPrice(chaos float64, divinePrice float64) string {
+	if divinePrice > 0 && chaos >= divinePrice {
+		return fmt.Sprintf("%.1fdiv", chaos/divinePrice)
 	}
-	return fmt.Sprintf("%.0f", chaos)
+	if chaos >= 1000 {
+		return fmt.Sprintf("%.1fkc", chaos/1000)
+	}
+	return fmt.Sprintf("%.0fc", chaos)
+}
+
+// LeagueSlug converts a league name to a poe.ninja URL slug.
+// e.g. "Standard" -> "standard", "Legacy of Phrecia" -> "legacy-of-phrecia"
+func LeagueSlug(league string) string {
+	return strings.ToLower(strings.ReplaceAll(league, " ", "-"))
 }
 
 // FilterGems removes disabled gems and zero-value entries.

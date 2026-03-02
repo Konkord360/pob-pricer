@@ -48,13 +48,17 @@ type Item struct {
 	Influenced []string // e.g. "Shaper", "Elder"
 	Variant    string
 
+	// Search options
+	BaseTypeEnabled bool // Whether to include base type in trade search (default true)
+
 	// Pricing results
 	PriceMin      float64 // In chaos
 	PriceMax      float64 // In chaos (same as PriceMin for exact prices)
 	PriceCurrency string  // "chaos", "divine", etc.
 	Priced        bool
 	PriceError    string
-	Included      bool // Whether item is included in build total
+	Included      bool   // Whether item is included in build total
+	TradeURL      string // URL to the trade search results
 }
 
 // Gem represents a skill gem parsed from PoB XML.
@@ -66,11 +70,16 @@ type Gem struct {
 	Enabled   bool
 	Group     string // Slot it's socketed in, e.g. "Body Armour"
 
+	// Search overrides (default to Level/Quality from PoB)
+	SearchLevel   int // Min level for poe.ninja lookup
+	SearchQuality int // Min quality for poe.ninja lookup
+
 	// Pricing results
 	Price      float64
 	Priced     bool
 	PriceError string
 	Included   bool
+	TradeURL   string // URL to poe.ninja detail page
 }
 
 // BuildData holds all parsed data from a PoB export.

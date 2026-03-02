@@ -61,6 +61,9 @@ type ItemLine struct {
 	GemQuality   int     `json:"gemQuality"`
 	Corrupted    bool    `json:"corrupted"`
 	ItemType     string  `json:"itemType"`
+
+	// Set by FetchAllUniques to identify the URL slug for poe.ninja links.
+	CategorySlug string `json:"-"`
 }
 
 // CurrencyOverviewResponse represents poe.ninja's currency overview response.
@@ -101,6 +104,15 @@ func (c *Client) FetchUniqueItems(itemType string) ([]ItemLine, error) {
 
 // FetchAllUniques fetches unique items from all equipment categories.
 func (c *Client) FetchAllUniques() ([]ItemLine, error) {
+	// Map API type to poe.ninja URL slug
+	typeToSlug := map[string]string{
+		"UniqueWeapon":    "unique-weapons",
+		"UniqueArmour":    "unique-armours",
+		"UniqueAccessory": "unique-accessories",
+		"UniqueFlask":     "unique-flasks",
+		"UniqueJewel":     "unique-jewels",
+	}
+
 	types := []string{
 		"UniqueWeapon",
 		"UniqueArmour",
@@ -126,6 +138,10 @@ func (c *Client) FetchAllUniques() ([]ItemLine, error) {
 					firstErr = err
 				}
 				return
+			}
+			slug := typeToSlug[itemType]
+			for i := range items {
+				items[i].CategorySlug = slug
 			}
 			allItems = append(allItems, items...)
 		}(t)
@@ -178,7 +194,8 @@ func (c *Client) FetchDivinePrice() (float64, error) {
 
 // FindUniquePrice finds the chaos price for a unique item by name.
 // It prefers 0-link variants unless the item has specific link count.
-func FindUniquePrice(items []ItemLine, name string, baseType string) (float64, bool) {
+// Returns the price, the detailsId slug, the category slug, and whether a match was found.
+func FindUniquePrice(items []ItemLine, name string, baseType string) (float64, string, string, bool) {
 	nameLower := strings.ToLower(strings.TrimSpace(name))
 	baseLower := strings.ToLower(strings.TrimSpace(baseType))
 
@@ -200,7 +217,7 @@ func FindUniquePrice(items []ItemLine, name string, baseType string) (float64, b
 
 		// Prefer 0-link variant (non-linked price)
 		if items[i].Links == 0 {
-			return items[i].ChaosValue, true
+			return items[i].ChaosValue, items[i].DetailsID, items[i].CategorySlug, true
 		}
 		if bestMatch == nil || items[i].Links < bestMatch.Links {
 			bestMatch = &items[i]
@@ -208,16 +225,34 @@ func FindUniquePrice(items []ItemLine, name string, baseType string) (float64, b
 	}
 
 	if bestMatch != nil {
-		return bestMatch.ChaosValue, true
+		return bestMatch.ChaosValue, bestMatch.DetailsID, bestMatch.CategorySlug, true
 	}
 
-	return 0, false
+	return 0, "", "", false
 }
 
 // FindGemPrice finds the chaos price for a gem by name, level, and quality.
-func FindGemPrice(gems []ItemLine, name string, level int, quality int) (float64, bool) {
+// Returns the price, the detailsId slug for poe.ninja links, and whether a match was found.
+// If no exact name match is found and the name doesn't already end with " Support",
+// it retries with " Support" appended (PoB sometimes omits this suffix).
+func FindGemPrice(gems []ItemLine, name string, level int, quality int) (float64, string, bool) {
 	nameLower := strings.ToLower(strings.TrimSpace(name))
 
+	if price, detailsID, found := findGemByName(gems, nameLower, level, quality); found {
+		return price, detailsID, true
+	}
+
+	// Retry with " Support" suffix — PoB often stores support gems without it
+	// (e.g. "Multistrike" instead of "Multistrike Support")
+	if !strings.HasSuffix(nameLower, " support") {
+		return findGemByName(gems, nameLower+" support", level, quality)
+	}
+
+	return 0, "", false
+}
+
+// findGemByName searches gems for an exact name match and returns the best level/quality match.
+func findGemByName(gems []ItemLine, nameLower string, level int, quality int) (float64, string, bool) {
 	var bestMatch *ItemLine
 	var bestScore int // Higher = better match
 
@@ -248,10 +283,10 @@ func FindGemPrice(gems []ItemLine, name string, level int, quality int) (float64
 	}
 
 	if bestMatch != nil {
-		return bestMatch.ChaosValue, true
+		return bestMatch.ChaosValue, bestMatch.DetailsID, true
 	}
 
-	return 0, false
+	return 0, "", false
 }
 
 // cachedGet performs a GET request with caching.

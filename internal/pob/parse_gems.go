@@ -107,13 +107,15 @@ func ParseGems(xmlData string) ([]models.Gem, error) {
 			seen[key] = true
 
 			gems = append(gems, models.Gem{
-				Name:      xmlGem.NameSpec,
-				Level:     level,
-				Quality:   quality,
-				QualityID: qualityID,
-				Enabled:   enabled,
-				Group:     skill.Slot,
-				Included:  true,
+				Name:          xmlGem.NameSpec,
+				Level:         level,
+				Quality:       quality,
+				QualityID:     qualityID,
+				Enabled:       enabled,
+				Group:         skill.Slot,
+				Included:      true,
+				SearchLevel:   level,
+				SearchQuality: quality,
 			})
 		}
 	}

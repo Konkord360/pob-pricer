@@ -76,7 +76,8 @@ func ParseItems(xmlData string) ([]models.Item, error) {
 		if slot, ok := slotMap[xmlItem.ID]; ok {
 			item.Slot = slot
 		}
-		item.Included = true // Include by default
+		item.Included = true         // Include by default
+		item.BaseTypeEnabled = false // Base type excluded from trade search by default
 		items = append(items, item)
 	}
 
