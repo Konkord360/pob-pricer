@@ -55,6 +55,11 @@ func (c *Client) GetSearchStatus() string {
 	return c.searchStatus
 }
 
+// StatsLoaded returns whether trade stats have been loaded (required for rare item searches).
+func (c *Client) StatsLoaded() bool {
+	return c.statMatcher != nil
+}
+
 // -- League detection --
 
 // LeagueInfo represents a league from the trade API.
@@ -310,6 +315,50 @@ func (c *Client) SearchRareItem(item models.Item, minValueMult float64) (minPric
 	return minPrice, maxPrice, tradeURL, false, nil
 }
 
+// slotToCategory maps a PoB item slot name to a PoE Trade API category filter value.
+// This ensures trade searches are constrained to the correct item type (e.g., gloves
+// searches don't return quivers). For weapon slots, the base type is used to
+// disambiguate shields, quivers, and actual weapons.
+func slotToCategory(slot, baseType string) string {
+	switch slot {
+	case "Helmet":
+		return "armour.helmet"
+	case "Body Armour":
+		return "armour.chest"
+	case "Gloves":
+		return "armour.gloves"
+	case "Boots":
+		return "armour.boots"
+	case "Belt":
+		return "accessory.belt"
+	case "Amulet":
+		return "accessory.amulet"
+	}
+
+	if strings.HasPrefix(slot, "Ring") {
+		return "accessory.ring"
+	}
+	if strings.HasPrefix(slot, "Flask") {
+		return "flask"
+	}
+	if strings.HasPrefix(slot, "Jewel") {
+		return "jewel"
+	}
+	if strings.HasPrefix(slot, "Weapon") {
+		// Weapon 2 (off-hand) can be a shield or quiver
+		bt := strings.ToLower(baseType)
+		if strings.Contains(bt, "shield") || strings.Contains(bt, "buckler") {
+			return "armour.shield"
+		}
+		if strings.Contains(bt, "quiver") {
+			return "armour.quiver"
+		}
+		return "weapon"
+	}
+
+	return "" // Unknown slot — don't filter
+}
+
 // buildRareQuery constructs the trade search query for a rare item.
 func (c *Client) buildRareQuery(item models.Item, minValueMult float64) (SearchQuery, error) {
 	// Build stat filters from enabled mods
@@ -358,9 +407,15 @@ func (c *Client) buildRareQuery(item models.Item, minValueMult float64) (SearchQ
 			},
 			Filters: SearchFilters{
 				TypeFilters: &TypeFilters{
-					Filters: TypeFilterValues{
-						Rarity: &FilterOption{Option: "nonunique"},
-					},
+					Filters: func() TypeFilterValues {
+						tf := TypeFilterValues{
+							Rarity: &FilterOption{Option: "nonunique"},
+						}
+						if cat := slotToCategory(item.Slot, item.BaseType); cat != "" {
+							tf.Category = &FilterOption{Option: cat}
+						}
+						return tf
+					}(),
 				},
 				TradeFilters: &TradeFilters{
 					Filters: TradeFilterValues{

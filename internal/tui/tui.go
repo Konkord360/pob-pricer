@@ -3,10 +3,15 @@ package tui
 import (
 	"fmt"
 	"strings"
+	"time"
 
+	"github.com/charmbracelet/bubbles/textinput"
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/charmbracelet/lipgloss"
+	"github.com/konrad/pob-pricer/internal/builds"
+	"github.com/konrad/pob-pricer/internal/cache"
 	"github.com/konrad/pob-pricer/internal/models"
+	"github.com/konrad/pob-pricer/internal/pob"
 	"github.com/konrad/pob-pricer/internal/pricer"
 )
 
@@ -61,6 +66,16 @@ var (
 
 	sliderStyle = lipgloss.NewStyle().
 			Foreground(lipgloss.Color("39"))
+
+	buildPickerStyle = lipgloss.NewStyle().
+				Bold(true).
+				Foreground(lipgloss.Color("86"))
+
+	dimStyle = lipgloss.NewStyle().
+			Foreground(lipgloss.Color("243"))
+
+	loadingStyle = lipgloss.NewStyle().
+			Foreground(lipgloss.Color("226"))
 )
 
 // -- Views --
@@ -68,7 +83,10 @@ var (
 type viewMode int
 
 const (
-	viewMain viewMode = iota
+	viewBuildPicker viewMode = iota
+	viewBuildName
+	viewLoading
+	viewMain
 	viewModEditor
 	viewUniqueEditor
 	viewGemEditor
@@ -93,10 +111,70 @@ type listItem struct {
 	ItemIdx int // Index into uniques/rares slice
 }
 
+// -- Messages --
+
+// RarePricedMsg is sent when a rare item has been re-priced.
+type RarePricedMsg struct {
+	Idx      int
+	MinPrice float64
+	MaxPrice float64
+	TradeURL string
+	Err      error
+}
+
+// GemRepricedMsg is sent when a gem has been re-priced via the gem editor.
+type GemRepricedMsg struct {
+	Idx      int
+	Price    float64
+	TradeURL string
+	Found    bool
+}
+
+// PricingProgressMsg is sent during async pricing to report status.
+type PricingProgressMsg struct {
+	Text string
+}
+
+// PricingDoneMsg is sent when async pricing completes.
+type PricingDoneMsg struct {
+	Gems        []models.Gem
+	Uniques     []models.Item
+	Rares       []models.Item
+	DivinePrice float64
+	League      string
+	Pricer      *pricer.Pricer
+	Err         error
+}
+
+// BuildsLoadedMsg is sent when the build list has been loaded from disk.
+type BuildsLoadedMsg struct {
+	Builds []builds.SavedBuild
+	Err    error
+}
+
+// PricerReadyMsg is sent when background pricer initialization completes.
+type PricerReadyMsg struct {
+	Pricer *pricer.Pricer
+	Err    error
+}
+
+// -- Config holds flags passed from main --
+
+type Config struct {
+	League     string
+	MinValue   int
+	CacheTTL   int
+	NoCache    bool
+	InitialPoB string // PoB code passed as CLI arg
+}
+
 // -- Model --
 
 // Model is the top-level BubbleTea model.
 type Model struct {
+	// Config
+	config Config
+
 	// Data
 	gems    []models.Gem
 	uniques []models.Item
@@ -127,6 +205,17 @@ type Model struct {
 	editingGemIdx   int
 	gemEditorCursor int // 0 = min level, 1 = min quality
 
+	// Build picker state
+	savedBuilds      []builds.SavedBuild
+	buildCursor      int
+	pobInput         textinput.Model
+	nameInput        textinput.Model
+	pendingPoB       string
+	currentBuildName string
+
+	// Loading state
+	loadingMsgs []string
+
 	// Status messages
 	statusMsg string
 
@@ -135,20 +224,42 @@ type Model struct {
 	height int
 }
 
-// NewModel creates a new TUI model with pricing data.
-func NewModel(gems []models.Gem, uniques []models.Item, rares []models.Item, divinePrice float64, league string, p *pricer.Pricer) Model {
+// NewModel creates a new TUI model starting at the build picker.
+func NewModel(config Config) Model {
+	pi := textinput.New()
+	pi.Placeholder = "Paste PoB export code here..."
+	pi.CharLimit = 100000
+	pi.Width = 60
+	pi.Focus()
+
+	ni := textinput.New()
+	ni.Placeholder = "Enter a name for this build..."
+	ni.CharLimit = 100
+	ni.Width = 40
+
 	m := Model{
-		gems:            gems,
-		uniques:         uniques,
-		rares:           rares,
-		divinePrice:     divinePrice,
-		league:          league,
-		pricerRef:       p,
-		view:            viewMain,
-		minValuePercent: 80,
+		config:          config,
+		view:            viewBuildPicker,
+		minValuePercent: config.MinValue,
 		width:           80,
 		height:          40,
+		pobInput:        pi,
+		nameInput:       ni,
 	}
+	return m
+}
+
+// NewModelWithData creates a model pre-loaded with pricing data (used when restoring from cache).
+func NewModelWithData(gems []models.Gem, uniques []models.Item, rares []models.Item, divinePrice float64, league string, p *pricer.Pricer, buildName string, config Config) Model {
+	m := NewModel(config)
+	m.gems = gems
+	m.uniques = uniques
+	m.rares = rares
+	m.divinePrice = divinePrice
+	m.league = league
+	m.pricerRef = p
+	m.view = viewMain
+	m.currentBuildName = buildName
 	m.buildFlatList()
 	return m
 }
@@ -179,28 +290,33 @@ func (m *Model) buildFlatList() {
 	}
 }
 
-// -- Messages --
-
-// RarePricedMsg is sent when a rare item has been re-priced.
-type RarePricedMsg struct {
-	Idx      int
-	MinPrice float64
-	MaxPrice float64
-	TradeURL string
-	Err      error
-}
-
-// GemRepricedMsg is sent when a gem has been re-priced via the gem editor.
-type GemRepricedMsg struct {
-	Idx      int
-	Price    float64
-	TradeURL string
-	Found    bool
-}
-
 // Init implements tea.Model.
 func (m Model) Init() tea.Cmd {
-	return tea.WindowSize()
+	cmds := []tea.Cmd{tea.WindowSize(), m.pobInput.Focus()}
+
+	// Load saved builds
+	cmds = append(cmds, loadBuildsCmd())
+
+	// If a PoB code was passed as CLI arg, auto-submit it
+	if m.config.InitialPoB != "" {
+		cmds = append(cmds, func() tea.Msg {
+			return autoSubmitPoBMsg{code: m.config.InitialPoB}
+		})
+	}
+
+	return tea.Batch(cmds...)
+}
+
+// autoSubmitPoBMsg is sent when a PoB code was provided via CLI arg.
+type autoSubmitPoBMsg struct {
+	code string
+}
+
+func loadBuildsCmd() tea.Cmd {
+	return func() tea.Msg {
+		blds, err := builds.ListBuilds()
+		return BuildsLoadedMsg{Builds: blds, Err: err}
+	}
 }
 
 // Update implements tea.Model.
@@ -209,7 +325,72 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case tea.WindowSizeMsg:
 		m.width = msg.Width
 		m.height = msg.Height
-		m.viewHeight = m.height - 6 // Reserve space for header/footer
+		m.viewHeight = m.height - 6
+		return m, nil
+
+	case BuildsLoadedMsg:
+		if msg.Err == nil {
+			m.savedBuilds = msg.Builds
+		}
+		return m, nil
+
+	case PricerReadyMsg:
+		if msg.Err != nil {
+			m.statusMsg = fmt.Sprintf("Pricer init warning: %s", msg.Err.Error())
+		} else {
+			m.pricerRef = msg.Pricer
+			m.statusMsg = ""
+		}
+		return m, nil
+
+	case autoSubmitPoBMsg:
+		m.pendingPoB = strings.TrimSpace(msg.code)
+		m.view = viewBuildName
+		m.nameInput.SetValue("")
+		m.nameInput.Focus()
+		return m, m.nameInput.Focus()
+
+	case PricingProgressMsg:
+		m.loadingMsgs = append(m.loadingMsgs, msg.Text)
+		return m, nil
+
+	case PricingDoneMsg:
+		if msg.Err != nil {
+			m.loadingMsgs = append(m.loadingMsgs, fmt.Sprintf("Error: %s", msg.Err.Error()))
+			m.statusMsg = msg.Err.Error()
+			// Go back to build picker after error
+			m.view = viewBuildPicker
+			m.pobInput.Focus()
+			return m, m.pobInput.Focus()
+		}
+		m.gems = msg.Gems
+		m.uniques = msg.Uniques
+		m.rares = msg.Rares
+		m.divinePrice = msg.DivinePrice
+		m.league = msg.League
+		m.pricerRef = msg.Pricer
+		m.buildFlatList()
+		m.cursor = 0
+		m.scrollTop = 0
+		m.view = viewMain
+
+		// Save build with cached results
+		if m.currentBuildName != "" {
+			saveBuild := builds.SavedBuild{
+				Name:      m.currentBuildName,
+				PoBCode:   m.pendingPoB,
+				CreatedAt: time.Now(),
+				CachedResult: &builds.CachedPriceResult{
+					Gems:        m.gems,
+					Uniques:     m.uniques,
+					Rares:       m.rares,
+					DivinePrice: m.divinePrice,
+					League:      m.league,
+					PricedAt:    time.Now(),
+				},
+			}
+			_ = builds.SaveBuild(saveBuild) // best-effort
+		}
 		return m, nil
 
 	case RarePricedMsg:
@@ -249,6 +430,12 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 	case tea.KeyMsg:
 		switch m.view {
+		case viewBuildPicker:
+			return m.updateBuildPicker(msg)
+		case viewBuildName:
+			return m.updateBuildName(msg)
+		case viewLoading:
+			return m.updateLoading(msg)
 		case viewModEditor:
 			return m.updateModEditor(msg)
 		case viewUniqueEditor:
@@ -260,6 +447,18 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 	}
 
+	// Pass through to textinput models if in relevant views
+	switch m.view {
+	case viewBuildPicker:
+		var cmd tea.Cmd
+		m.pobInput, cmd = m.pobInput.Update(msg)
+		return m, cmd
+	case viewBuildName:
+		var cmd tea.Cmd
+		m.nameInput, cmd = m.nameInput.Update(msg)
+		return m, cmd
+	}
+
 	return m, nil
 }
 
@@ -269,6 +468,15 @@ func (m Model) updateMainView(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	switch msg.String() {
 	case "q", "ctrl+c":
 		return m, tea.Quit
+
+	case "b":
+		// Back to build picker
+		m.view = viewBuildPicker
+		m.statusMsg = ""
+		m.pobInput.SetValue("")
+		m.pobInput.Focus()
+		// Refresh saved builds
+		return m, tea.Batch(m.pobInput.Focus(), loadBuildsCmd())
 
 	case "up", "k":
 		m.cursor--
@@ -363,93 +571,6 @@ func (m Model) updateMainView(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	return m, nil
 }
 
-// -- Mod editor update --
-
-func (m Model) updateModEditor(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
-	rare := &m.rares[m.editingRareIdx]
-	modCount := len(rare.Mods)
-
-	switch msg.String() {
-	case "esc":
-		m.view = viewMain
-		m.statusMsg = ""
-		return m, nil
-
-	case "q", "ctrl+c":
-		return m, tea.Quit
-
-	case "up", "k":
-		m.modCursor--
-		if m.modCursor < -1 {
-			m.modCursor = -1
-		}
-		m.ensureModVisible()
-
-	case "down", "j":
-		m.modCursor++
-		if m.modCursor >= modCount {
-			m.modCursor = modCount - 1
-		}
-		if m.modCursor < -1 {
-			m.modCursor = -1
-		}
-		m.ensureModVisible()
-
-	case " ":
-		if m.modCursor == -1 {
-			// Toggle base type
-			rare.BaseTypeEnabled = !rare.BaseTypeEnabled
-		} else if m.modCursor >= 0 && m.modCursor < modCount {
-			// Toggle mod
-			rare.Mods[m.modCursor].Enabled = !rare.Mods[m.modCursor].Enabled
-		}
-
-	case "a":
-		for i := range rare.Mods {
-			rare.Mods[i].Enabled = true
-		}
-
-	case "n":
-		for i := range rare.Mods {
-			rare.Mods[i].Enabled = false
-		}
-
-	case "+", "=":
-		if m.minValuePercent < 100 {
-			m.minValuePercent += 5
-		}
-
-	case "-", "_":
-		if m.minValuePercent > 0 {
-			m.minValuePercent -= 5
-		}
-
-	case "s":
-		// Re-search with current mod selection
-		m.statusMsg = "Searching..."
-		rareIdx := m.editingRareIdx
-		minMult := float64(m.minValuePercent) / 100.0
-		item := *rare
-		return m, func() tea.Msg {
-			minP, maxP, tradeURL, _, err := m.pricerRef.TradeClient.SearchRareItem(item, minMult)
-			return RarePricedMsg{Idx: rareIdx, MinPrice: minP, MaxPrice: maxP, TradeURL: tradeURL, Err: err}
-		}
-
-	case "t":
-		// Toggle search mode between instant buyout and any
-		current := m.pricerRef.TradeClient.GetSearchStatus()
-		if current == "securable" {
-			m.pricerRef.TradeClient.SetSearchStatus("any")
-			m.statusMsg = "Search mode: Any status"
-		} else {
-			m.pricerRef.TradeClient.SetSearchStatus("securable")
-			m.statusMsg = "Search mode: Instant buyout"
-		}
-	}
-
-	return m, nil
-}
-
 // -- Scroll helpers --
 
 func (m *Model) ensureVisible() {
@@ -480,6 +601,12 @@ func isHeader(item listItem) bool {
 // View implements tea.Model.
 func (m Model) View() string {
 	switch m.view {
+	case viewBuildPicker:
+		return m.viewBuildPickerView()
+	case viewBuildName:
+		return m.viewBuildNameView()
+	case viewLoading:
+		return m.viewLoadingView()
 	case viewModEditor:
 		return m.viewModEditor()
 	case viewUniqueEditor:
@@ -487,15 +614,19 @@ func (m Model) View() string {
 	case viewGemEditor:
 		return m.viewGemEditor()
 	default:
-		return m.viewMain()
+		return m.viewMainView()
 	}
 }
 
-func (m Model) viewMain() string {
+func (m Model) viewMainView() string {
 	var b strings.Builder
 
 	// Title bar
-	title := titleStyle.Render(fmt.Sprintf(" PoB Build Pricer   League: %s ", m.league))
+	buildInfo := ""
+	if m.currentBuildName != "" {
+		buildInfo = fmt.Sprintf("  Build: %s", m.currentBuildName)
+	}
+	title := titleStyle.Render(fmt.Sprintf(" PoB Build Pricer   League: %s%s ", m.league, buildInfo))
 	b.WriteString(title)
 	b.WriteString("\n\n")
 
@@ -538,7 +669,7 @@ func (m Model) viewMain() string {
 		b.WriteString(helpStyle.Render(m.statusMsg))
 		b.WriteString("\n")
 	}
-	b.WriteString(helpStyle.Render(" [space] toggle  [a] all  [n] none  [e] edit item  [q] quit"))
+	b.WriteString(helpStyle.Render(" [space] toggle  [a] all  [n] none  [e] edit item  [b] builds  [q] quit"))
 	b.WriteString("\n")
 
 	return b.String()
@@ -569,7 +700,6 @@ func (m Model) renderMainLine(item listItem, isCursor bool, totals models.PriceR
 		} else if g.PriceError != "" {
 			price = errorStyle.Render(g.PriceError)
 		}
-		// Right-align price
 		nameWidth := m.width - 20
 		if nameWidth < 30 {
 			nameWidth = 30
@@ -628,327 +758,109 @@ func (m Model) renderMainLine(item listItem, isCursor bool, totals models.PriceR
 	return ""
 }
 
-func (m Model) viewModEditor() string {
-	var b strings.Builder
-	rare := m.rares[m.editingRareIdx]
+// -- Pricing command --
 
-	// Title
-	title := modEditorTitle.Render(fmt.Sprintf(
-		" Edit Search Mods ── %s (%s) ", rare.BaseType, rare.Slot))
-	b.WriteString(title)
-	b.WriteString("\n\n")
-
-	// Item info
-	if rare.Name != "" && rare.Name != rare.BaseType {
-		b.WriteString(fmt.Sprintf("  Name: %s\n", rare.Name))
-	}
-	b.WriteString("\n")
-
-	// Base type toggle (cursor position -1)
-	b.WriteString(fmt.Sprintf("  %s\n", groupHeaderStyle.Render("── Base Type ──")))
-	{
-		cursor := "  "
-		if m.modCursor == -1 {
-			cursor = cursorStyle.Render("> ")
-		}
-		cb := checkboxOff
-		style := modDisabledStyle
-		if rare.BaseTypeEnabled {
-			cb = checkboxOn
-			style = modEnabledStyle
-		}
-		b.WriteString(fmt.Sprintf("  %s%s %s\n", cursor, cb, style.Render(rare.BaseType)))
-	}
-	b.WriteString("\n")
-
-	// Render mods with group headers inline
-	// modCursor indexes directly into rare.Mods (0 to len-1)
-	var lastType models.ModType
-	for i, mod := range rare.Mods {
-		// Print group header when mod type changes
-		if mod.Type != lastType {
-			label := modTypeLabel(mod.Type)
-			b.WriteString(fmt.Sprintf("  %s\n", groupHeaderStyle.Render("── "+label+" ──")))
-			lastType = mod.Type
+// startPricingCmd returns a tea.Cmd that runs the full pricing pipeline async.
+func (m Model) startPricingCmd(pobCode string) tea.Cmd {
+	config := m.config
+	return func() tea.Msg {
+		// Decode PoB
+		xmlData, err := pob.Decode(pobCode)
+		if err != nil {
+			return PricingDoneMsg{Err: fmt.Errorf("failed to decode PoB: %w", err)}
 		}
 
-		cursor := "  "
-		if m.modCursor == i {
-			cursor = cursorStyle.Render("> ")
+		// Parse items and gems
+		items, err := pob.ParseItems(xmlData)
+		if err != nil {
+			return PricingDoneMsg{Err: fmt.Errorf("failed to parse items: %w", err)}
 		}
 
-		cb := checkboxOff
-		style := modDisabledStyle
-		if mod.Enabled {
-			cb = checkboxOn
-			style = modEnabledStyle
+		gems, err := pob.ParseGems(xmlData)
+		if err != nil {
+			return PricingDoneMsg{Err: fmt.Errorf("failed to parse gems: %w", err)}
 		}
 
-		text := mod.Text
-		if len(mod.Values) > 0 {
-			minVal := mod.Values[0] * float64(m.minValuePercent) / 100.0
-			text = fmt.Sprintf("%s (min: %.0f)", mod.Text, minVal)
+		// Filter and classify
+		gems = pricer.FilterGems(gems)
+		uniques, rares := pricer.ClassifyItems(items)
+
+		// Detect league
+		league := config.League
+		if league == "" {
+			tc := pricer.New("") // temp pricer for league detection
+			detected, err := tc.TradeClient.DetectChallengeLeague()
+			if err != nil {
+				return PricingDoneMsg{Err: fmt.Errorf("failed to detect league: %w", err)}
+			}
+			league = detected
 		}
 
-		b.WriteString(fmt.Sprintf("  %s%s %s\n", cursor, cb, style.Render(text)))
+		// Initialize pricer
+		p := pricer.New(league)
+		p.MinValueMult = float64(config.MinValue) / 100.0
+
+		// Set up cache
+		if !config.NoCache && config.CacheTTL > 0 {
+			ttl := time.Duration(config.CacheTTL) * time.Minute
+			dc, err := cache.New("", ttl)
+			if err == nil {
+				p.TradeClient.SetCache(dc)
+			}
+		}
+
+		// Init (fetch ninja data + trade stats)
+		err = p.Init(func(msg string) {
+			// Can't send tea.Msg from inside a Cmd closure easily,
+			// so progress is not reported for now. The loading view
+			// shows a generic "pricing..." message.
+		})
+		if err != nil {
+			return PricingDoneMsg{Err: fmt.Errorf("failed to initialize pricer: %w", err)}
+		}
+
+		// Price all items
+		pricedGems := p.PriceGems(gems)
+		pricedUniques := p.PriceUniques(uniques)
+		pricedRares := p.PriceRares(rares, func(msg string) {})
+
+		return PricingDoneMsg{
+			Gems:        pricedGems,
+			Uniques:     pricedUniques,
+			Rares:       pricedRares,
+			DivinePrice: p.DivinePrice,
+			League:      league,
+			Pricer:      p,
+		}
 	}
-
-	b.WriteString("\n")
-
-	// Min value slider
-	sliderBar := renderSlider(m.minValuePercent)
-	b.WriteString(fmt.Sprintf("  Min value multiplier: %s %d%%\n",
-		sliderStyle.Render(sliderBar), m.minValuePercent))
-
-	// Search mode
-	modeLabel := "Instant buyout"
-	if m.pricerRef.TradeClient.GetSearchStatus() == "any" {
-		modeLabel = "Any status"
-	}
-	b.WriteString(fmt.Sprintf("  Search mode: %s\n", helpStyle.Render(modeLabel)))
-
-	// Current price
-	b.WriteString("\n")
-	if rare.Priced {
-		b.WriteString(fmt.Sprintf("  Current price: %s\n",
-			priceStyle.Render(pricer.FormatPriceRange(rare.PriceMin, rare.PriceMax, m.divinePrice))))
-	} else if rare.PriceError != "" {
-		b.WriteString(fmt.Sprintf("  Price: %s\n", errorStyle.Render(rare.PriceError)))
-	} else {
-		b.WriteString("  Price: not yet searched\n")
-	}
-
-	// Trade URL
-	if rare.TradeURL != "" {
-		b.WriteString(fmt.Sprintf("  Trade: %s\n", helpStyle.Render(rare.TradeURL)))
-	}
-
-	// Status
-	if m.statusMsg != "" {
-		b.WriteString(fmt.Sprintf("\n  %s\n", m.statusMsg))
-	}
-
-	// Help
-	b.WriteString("\n")
-	b.WriteString(helpStyle.Render("  [space] toggle  [a] all  [n] none  [+/-] adjust min %  [t] mode  [s] search  [esc] back"))
-	b.WriteString("\n")
-
-	return b.String()
 }
 
-// -- Unique editor update --
+// initPricerCmd returns a tea.Cmd that initializes a pricer in the background.
+// Used when loading a build from cache so the pricer is ready for re-searches.
+func initPricerCmd(config Config, league string) tea.Cmd {
+	return func() tea.Msg {
+		p := pricer.New(league)
+		p.MinValueMult = float64(config.MinValue) / 100.0
 
-func (m Model) updateUniqueEditor(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
-	switch msg.String() {
-	case "esc":
-		m.view = viewMain
-		m.statusMsg = ""
-		return m, nil
-	case "q", "ctrl+c":
-		return m, tea.Quit
+		// Set up disk cache
+		if !config.NoCache && config.CacheTTL > 0 {
+			ttl := time.Duration(config.CacheTTL) * time.Minute
+			dc, err := cache.New("", ttl)
+			if err == nil {
+				p.TradeClient.SetCache(dc)
+			}
+		}
+
+		// Init (fetch ninja data + trade stats in parallel)
+		err := p.Init(func(msg string) {})
+		if err != nil {
+			return PricerReadyMsg{Pricer: p, Err: err}
+		}
+		return PricerReadyMsg{Pricer: p}
 	}
-	return m, nil
 }
 
-// -- Unique editor view --
-
-func (m Model) viewUniqueEditor() string {
-	var b strings.Builder
-	u := m.uniques[m.editingUniqueIdx]
-
-	title := modEditorTitle.Render(fmt.Sprintf(" Unique Item ── %s ", u.Name))
-	b.WriteString(title)
-	b.WriteString("\n\n")
-
-	b.WriteString(fmt.Sprintf("  Name:      %s\n", u.Name))
-	b.WriteString(fmt.Sprintf("  Base Type: %s\n", u.BaseType))
-	b.WriteString(fmt.Sprintf("  Slot:      %s\n", u.Slot))
-	if u.Corrupted {
-		b.WriteString(fmt.Sprintf("  Corrupted: %s\n", errorStyle.Render("Yes")))
-	}
-	if len(u.Influenced) > 0 {
-		b.WriteString(fmt.Sprintf("  Influence: %s\n", strings.Join(u.Influenced, ", ")))
-	}
-
-	b.WriteString("\n")
-
-	// Mods (read-only display)
-	if len(u.Mods) > 0 {
-		var lastType models.ModType
-		for _, mod := range u.Mods {
-			if mod.Type != lastType {
-				label := modTypeLabel(mod.Type)
-				b.WriteString(fmt.Sprintf("  %s\n", groupHeaderStyle.Render("── "+label+" ──")))
-				lastType = mod.Type
-			}
-			b.WriteString(fmt.Sprintf("    %s\n", modEnabledStyle.Render(mod.Text)))
-		}
-		b.WriteString("\n")
-	}
-
-	// Price
-	if u.Priced {
-		b.WriteString(fmt.Sprintf("  Price: %s\n",
-			priceStyle.Render(pricer.FormatPrice(u.PriceMin, m.divinePrice))))
-	} else if u.PriceError != "" {
-		b.WriteString(fmt.Sprintf("  Price: %s\n", errorStyle.Render(u.PriceError)))
-	} else {
-		b.WriteString("  Price: N/A\n")
-	}
-
-	// Trade URL
-	if u.TradeURL != "" {
-		b.WriteString(fmt.Sprintf("  poe.ninja: %s\n", helpStyle.Render(u.TradeURL)))
-	}
-
-	// Status
-	if m.statusMsg != "" {
-		b.WriteString(fmt.Sprintf("\n  %s\n", m.statusMsg))
-	}
-
-	b.WriteString("\n")
-	b.WriteString(helpStyle.Render("  [esc] back  [q] quit"))
-	b.WriteString("\n")
-
-	return b.String()
-}
-
-// -- Gem editor update --
-
-func (m Model) updateGemEditor(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
-	gem := &m.gems[m.editingGemIdx]
-
-	switch msg.String() {
-	case "esc":
-		m.view = viewMain
-		m.statusMsg = ""
-		return m, nil
-
-	case "q", "ctrl+c":
-		return m, tea.Quit
-
-	case "up", "k":
-		m.gemEditorCursor--
-		if m.gemEditorCursor < 0 {
-			m.gemEditorCursor = 0
-		}
-
-	case "down", "j":
-		m.gemEditorCursor++
-		if m.gemEditorCursor > 1 {
-			m.gemEditorCursor = 1
-		}
-
-	case "+", "=":
-		if m.gemEditorCursor == 0 {
-			// Increase min level
-			if gem.SearchLevel < 21 {
-				gem.SearchLevel++
-			}
-		} else {
-			// Increase min quality
-			if gem.SearchQuality < 23 {
-				gem.SearchQuality++
-			}
-		}
-
-	case "-", "_":
-		if m.gemEditorCursor == 0 {
-			// Decrease min level
-			if gem.SearchLevel > 1 {
-				gem.SearchLevel--
-			}
-		} else {
-			// Decrease min quality
-			if gem.SearchQuality > 0 {
-				gem.SearchQuality--
-			}
-		}
-
-	case "s":
-		// Re-price gem with current search level/quality
-		m.statusMsg = "Searching poe.ninja..."
-		gemIdx := m.editingGemIdx
-		gemCopy := *gem
-		return m, func() tea.Msg {
-			m.pricerRef.PriceGem(&gemCopy)
-			return GemRepricedMsg{
-				Idx:      gemIdx,
-				Price:    gemCopy.Price,
-				TradeURL: gemCopy.TradeURL,
-				Found:    gemCopy.Priced,
-			}
-		}
-	}
-
-	return m, nil
-}
-
-// -- Gem editor view --
-
-func (m Model) viewGemEditor() string {
-	var b strings.Builder
-	gem := m.gems[m.editingGemIdx]
-
-	title := modEditorTitle.Render(fmt.Sprintf(" Gem Editor ── %s ", gem.Name))
-	b.WriteString(title)
-	b.WriteString("\n\n")
-
-	b.WriteString(fmt.Sprintf("  Name:    %s\n", gem.Name))
-	b.WriteString(fmt.Sprintf("  Group:   %s\n", gem.Group))
-	b.WriteString(fmt.Sprintf("  PoB:     Level %d / Quality %d\n", gem.Level, gem.Quality))
-
-	b.WriteString("\n")
-	b.WriteString(fmt.Sprintf("  %s\n", groupHeaderStyle.Render("── Search Parameters ──")))
-
-	// Min Level (cursor 0)
-	{
-		cursor := "  "
-		if m.gemEditorCursor == 0 {
-			cursor = cursorStyle.Render("> ")
-		}
-		b.WriteString(fmt.Sprintf("  %s Min Level:   %s\n", cursor,
-			sliderStyle.Render(fmt.Sprintf("[%d]", gem.SearchLevel))))
-	}
-
-	// Min Quality (cursor 1)
-	{
-		cursor := "  "
-		if m.gemEditorCursor == 1 {
-			cursor = cursorStyle.Render("> ")
-		}
-		b.WriteString(fmt.Sprintf("  %s Min Quality: %s\n", cursor,
-			sliderStyle.Render(fmt.Sprintf("[%d]", gem.SearchQuality))))
-	}
-
-	b.WriteString("\n")
-
-	// Price
-	if gem.Priced {
-		b.WriteString(fmt.Sprintf("  Price: %s\n",
-			priceStyle.Render(pricer.FormatPrice(gem.Price, m.divinePrice))))
-	} else if gem.PriceError != "" {
-		b.WriteString(fmt.Sprintf("  Price: %s\n", errorStyle.Render(gem.PriceError)))
-	} else {
-		b.WriteString("  Price: N/A\n")
-	}
-
-	// Trade URL
-	if gem.TradeURL != "" {
-		b.WriteString(fmt.Sprintf("  poe.ninja: %s\n", helpStyle.Render(gem.TradeURL)))
-	}
-
-	// Status
-	if m.statusMsg != "" {
-		b.WriteString(fmt.Sprintf("\n  %s\n", m.statusMsg))
-	}
-
-	b.WriteString("\n")
-	b.WriteString(helpStyle.Render("  [+/-] adjust value  [s] search  [esc] back  [q] quit"))
-	b.WriteString("\n")
-
-	return b.String()
-}
+// -- Helpers --
 
 // modTypeLabel returns a human-readable label for a mod type.
 func modTypeLabel(t models.ModType) string {
