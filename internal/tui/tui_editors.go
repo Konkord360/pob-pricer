@@ -7,6 +7,7 @@ import (
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/konrad/pob-pricer/internal/models"
 	"github.com/konrad/pob-pricer/internal/pricer"
+	"github.com/konrad/pob-pricer/internal/trade"
 )
 
 // -- Mod editor update --
@@ -26,8 +27,8 @@ func (m Model) updateModEditor(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 
 	case "up", "k":
 		m.modCursor--
-		if m.modCursor < -1 {
-			m.modCursor = -1
+		if m.modCursor < -2 {
+			m.modCursor = -2
 		}
 		m.ensureModVisible()
 
@@ -36,13 +37,16 @@ func (m Model) updateModEditor(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		if m.modCursor >= modCount {
 			m.modCursor = modCount - 1
 		}
-		if m.modCursor < -1 {
-			m.modCursor = -1
+		if m.modCursor < -2 {
+			m.modCursor = -2
 		}
 		m.ensureModVisible()
 
 	case " ":
-		if m.modCursor == -1 {
+		if m.modCursor == -2 {
+			// Cycle category
+			rare.CategoryOverride = nextCategory(rare.Slot, rare.BaseType, rare.CategoryOverride)
+		} else if m.modCursor == -1 {
 			// Toggle base type
 			rare.BaseTypeEnabled = !rare.BaseTypeEnabled
 		} else if m.modCursor >= 0 && m.modCursor < modCount {
@@ -95,6 +99,23 @@ func (m Model) updateModEditor(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 			m.pricerRef.TradeClient.SetSearchStatus("securable")
 			m.statusMsg = "Search mode: Instant buyout"
 		}
+
+	case "d":
+		// Dump query JSON
+		if !m.pricerRef.TradeClient.StatsLoaded() {
+			m.statusMsg = "Pricer still initializing, please wait..."
+			return m, nil
+		}
+		minMult := float64(m.minValuePercent) / 100.0
+		jsonBytes, err := m.pricerRef.TradeClient.BuildRareQueryJSON(*rare, minMult)
+		if err != nil {
+			m.statusMsg = fmt.Sprintf("Error building query: %s", err)
+			return m, nil
+		}
+		m.queryDumpJSON = string(jsonBytes)
+		m.queryDumpScroll = 0
+		m.view = viewQueryDump
+		return m, nil
 	}
 
 	return m, nil
@@ -118,6 +139,31 @@ func (m Model) viewModEditor() string {
 	}
 	b.WriteString("\n")
 
+	// Category row (cursor position -2)
+	b.WriteString(fmt.Sprintf("  %s\n", groupHeaderStyle.Render("── Category ──")))
+	{
+		cursor := "  "
+		if m.modCursor == -2 {
+			cursor = cursorStyle.Render("> ")
+		}
+		autoCategory := trade.SlotToCategory(rare.Slot, rare.BaseType)
+		displayCategory := rare.CategoryOverride
+		if displayCategory == "" {
+			displayCategory = autoCategory
+		}
+		if displayCategory == "" {
+			displayCategory = "(none)"
+		}
+		label := displayCategory
+		if rare.CategoryOverride == "" {
+			label += " (auto)"
+		} else {
+			label += " (manual)"
+		}
+		b.WriteString(fmt.Sprintf("  %s%s\n", cursor, modEnabledStyle.Render(label)))
+	}
+	b.WriteString("\n")
+
 	// Base type toggle (cursor position -1)
 	b.WriteString(fmt.Sprintf("  %s\n", groupHeaderStyle.Render("── Base Type ──")))
 	{
@@ -134,6 +180,12 @@ func (m Model) viewModEditor() string {
 		b.WriteString(fmt.Sprintf("  %s%s %s\n", cursor, cb, style.Render(rare.BaseType)))
 	}
 	b.WriteString("\n")
+
+	// Get mod match results for display
+	var matchResults []trade.ModMatchResult
+	if m.pricerRef != nil && m.pricerRef.TradeClient.StatsLoaded() {
+		matchResults = m.pricerRef.TradeClient.MatchItemMods(rare)
+	}
 
 	// Render mods with group headers inline
 	var lastType models.ModType
@@ -163,7 +215,18 @@ func (m Model) viewModEditor() string {
 			text = fmt.Sprintf("%s (min: %.0f)", mod.Text, minVal)
 		}
 
-		b.WriteString(fmt.Sprintf("  %s%s %s\n", cursor, cb, style.Render(text)))
+		// Append match status
+		matchSuffix := ""
+		if mod.Enabled && len(matchResults) > i {
+			mr := matchResults[i]
+			if mr.Matched {
+				matchSuffix = helpStyle.Render(fmt.Sprintf(" → %s", mr.StatID))
+			} else {
+				matchSuffix = errorStyle.Render(" [no match]")
+			}
+		}
+
+		b.WriteString(fmt.Sprintf("  %s%s %s%s\n", cursor, cb, style.Render(text), matchSuffix))
 	}
 
 	b.WriteString("\n")
@@ -203,7 +266,150 @@ func (m Model) viewModEditor() string {
 
 	// Help
 	b.WriteString("\n")
-	b.WriteString(helpStyle.Render("  [space] toggle  [a] all  [n] none  [+/-] adjust min %  [t] mode  [s] search  [esc] back"))
+	b.WriteString(helpStyle.Render("  [space] toggle  [a] all  [n] none  [+/-] adjust min %  [t] mode  [s] search  [d] dump query  [esc] back"))
+	b.WriteString("\n")
+
+	return b.String()
+}
+
+// categoryOptionsForSlot returns the list of valid category values for cycling.
+// The auto-detected value is always first, and "" (any) is always last.
+func categoryOptionsForSlot(slot, baseType string) []string {
+	auto := trade.SlotToCategory(slot, baseType)
+
+	// Abyssal socket items are always jewels
+	if strings.Contains(slot, "Abyssal Socket") {
+		opts := []string{"jewel.abyss", "jewel", "jewel.cluster"}
+		result := []string{auto}
+		for _, o := range opts {
+			if o != auto {
+				result = append(result, o)
+			}
+		}
+		return append(result, "")
+	}
+
+	if strings.HasPrefix(slot, "Jewel") {
+		opts := []string{"jewel", "jewel.abyss", "jewel.cluster"}
+		// Ensure auto-detected is first, deduplicate
+		result := []string{auto}
+		for _, o := range opts {
+			if o != auto {
+				result = append(result, o)
+			}
+		}
+		return append(result, "")
+	}
+
+	if strings.HasPrefix(slot, "Weapon") {
+		opts := []string{"weapon", "armour.shield", "armour.quiver"}
+		result := []string{auto}
+		for _, o := range opts {
+			if o != auto {
+				result = append(result, o)
+			}
+		}
+		return append(result, "")
+	}
+
+	// For most slots: auto-detected and empty (any)
+	if auto != "" {
+		return []string{auto, ""}
+	}
+	return []string{""}
+}
+
+// nextCategory cycles to the next category option for the given slot.
+// currentOverride is the current CategoryOverride value (empty = auto).
+func nextCategory(slot, baseType, currentOverride string) string {
+	opts := categoryOptionsForSlot(slot, baseType)
+	if len(opts) <= 1 {
+		return currentOverride
+	}
+
+	// Determine which value is currently active
+	current := currentOverride
+	if current == "" {
+		current = trade.SlotToCategory(slot, baseType)
+	}
+
+	// Find current in opts and advance
+	for i, o := range opts {
+		if o == current {
+			next := opts[(i+1)%len(opts)]
+			// If next is the auto-detected value, clear the override
+			if next == trade.SlotToCategory(slot, baseType) {
+				return ""
+			}
+			return next
+		}
+	}
+
+	// Not found — reset to auto
+	return ""
+}
+
+// -- Query dump view --
+
+func (m Model) updateQueryDump(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
+	lines := strings.Count(m.queryDumpJSON, "\n") + 1
+	viewH := m.height - 4 // leave room for title + help
+
+	switch msg.String() {
+	case "esc", "d":
+		m.view = viewModEditor
+		return m, nil
+	case "q", "ctrl+c":
+		return m, tea.Quit
+	case "up", "k":
+		if m.queryDumpScroll > 0 {
+			m.queryDumpScroll--
+		}
+	case "down", "j":
+		if m.queryDumpScroll < lines-viewH {
+			m.queryDumpScroll++
+		}
+	}
+	return m, nil
+}
+
+func (m Model) viewQueryDumpView() string {
+	var b strings.Builder
+
+	title := modEditorTitle.Render(" Trade Query JSON ")
+	b.WriteString(title)
+	b.WriteString("\n\n")
+
+	lines := strings.Split(m.queryDumpJSON, "\n")
+	viewH := m.height - 6 // title + spacing + help
+	if viewH < 1 {
+		viewH = 1
+	}
+
+	end := m.queryDumpScroll + viewH
+	if end > len(lines) {
+		end = len(lines)
+	}
+	start := m.queryDumpScroll
+	if start > len(lines) {
+		start = len(lines)
+	}
+
+	for _, line := range lines[start:end] {
+		b.WriteString("  ")
+		b.WriteString(line)
+		b.WriteString("\n")
+	}
+
+	// Padding
+	rendered := end - start
+	for rendered < viewH {
+		b.WriteString("\n")
+		rendered++
+	}
+
+	b.WriteString("\n")
+	b.WriteString(helpStyle.Render("  [up/down] scroll  [esc] back  [q] quit"))
 	b.WriteString("\n")
 
 	return b.String()

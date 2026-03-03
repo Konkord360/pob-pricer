@@ -49,7 +49,8 @@ type Item struct {
 	Variant    string
 
 	// Search options
-	BaseTypeEnabled bool // Whether to include base type in trade search (default true)
+	BaseTypeEnabled  bool   // Whether to include base type in trade search (default true)
+	CategoryOverride string `json:"category_override,omitempty"` // Manual trade category override (empty = auto-detect)
 
 	// Pricing results
 	PriceMin      float64 // In chaos

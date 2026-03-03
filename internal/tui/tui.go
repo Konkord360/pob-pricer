@@ -102,6 +102,8 @@ const (
 	viewModEditor
 	viewUniqueEditor
 	viewGemEditor
+	viewLeagueInput
+	viewQueryDump
 )
 
 // -- Flat list items for navigation --
@@ -170,6 +172,16 @@ type PricerReadyMsg struct {
 	Err    error
 }
 
+// RefreshDoneMsg is sent when a price refresh completes (re-prices all items
+// using current configuration without re-parsing the PoB code).
+type RefreshDoneMsg struct {
+	Gems        []models.Gem
+	Uniques     []models.Item
+	Rares       []models.Item
+	DivinePrice float64
+	Err         error
+}
+
 // -- Config holds flags passed from main --
 
 type Config struct {
@@ -210,6 +222,10 @@ type Model struct {
 	modScrollTop    int
 	minValuePercent int // 0-100
 
+	// Query dump state
+	queryDumpJSON   string
+	queryDumpScroll int
+
 	// Unique editor state
 	editingUniqueIdx int
 
@@ -222,6 +238,7 @@ type Model struct {
 	buildCursor      int
 	pobInput         textinput.Model
 	nameInput        textinput.Model
+	leagueInput      textinput.Model
 	pendingPoB       string
 	currentBuildName string
 
@@ -249,6 +266,11 @@ func NewModel(config Config) Model {
 	ni.CharLimit = 100
 	ni.Width = 40
 
+	li := textinput.New()
+	li.Placeholder = "e.g. Standard, Settlers of Kalguur"
+	li.CharLimit = 100
+	li.Width = 40
+
 	m := Model{
 		config:          config,
 		view:            viewBuildPicker,
@@ -257,6 +279,7 @@ func NewModel(config Config) Model {
 		height:          40,
 		pobInput:        pi,
 		nameInput:       ni,
+		leagueInput:     li,
 	}
 	return m
 }
@@ -387,22 +410,7 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.view = viewMain
 
 		// Save build with cached results
-		if m.currentBuildName != "" {
-			saveBuild := builds.SavedBuild{
-				Name:      m.currentBuildName,
-				PoBCode:   m.pendingPoB,
-				CreatedAt: time.Now(),
-				CachedResult: &builds.CachedPriceResult{
-					Gems:        m.gems,
-					Uniques:     m.uniques,
-					Rares:       m.rares,
-					DivinePrice: m.divinePrice,
-					League:      m.league,
-					PricedAt:    time.Now(),
-				},
-			}
-			_ = builds.SaveBuild(saveBuild) // best-effort
-		}
+		m.saveBuild()
 		return m, nil
 
 	case RarePricedMsg:
@@ -440,6 +448,30 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		return m, nil
 
+	case RefreshDoneMsg:
+		if msg.Err != nil {
+			m.statusMsg = fmt.Sprintf("Refresh failed: %s", msg.Err.Error())
+			m.view = viewMain
+			return m, nil
+		}
+		m.gems = msg.Gems
+		m.uniques = msg.Uniques
+		m.rares = msg.Rares
+		m.divinePrice = msg.DivinePrice
+		m.buildFlatList()
+		// Clamp cursor in case the list changed size
+		if m.cursor >= len(m.flatList) {
+			m.cursor = len(m.flatList) - 1
+		}
+		if m.cursor < 0 {
+			m.cursor = 0
+		}
+		m.view = viewMain
+		m.statusMsg = "Prices refreshed."
+		// Auto-save after refresh
+		m.saveBuild()
+		return m, nil
+
 	case tea.KeyMsg:
 		switch m.view {
 		case viewBuildPicker:
@@ -454,6 +486,10 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			return m.updateUniqueEditor(msg)
 		case viewGemEditor:
 			return m.updateGemEditor(msg)
+		case viewLeagueInput:
+			return m.updateLeagueInput(msg)
+		case viewQueryDump:
+			return m.updateQueryDump(msg)
 		default:
 			return m.updateMainView(msg)
 		}
@@ -469,9 +505,34 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		var cmd tea.Cmd
 		m.nameInput, cmd = m.nameInput.Update(msg)
 		return m, cmd
+	case viewLeagueInput:
+		var cmd tea.Cmd
+		m.leagueInput, cmd = m.leagueInput.Update(msg)
+		return m, cmd
 	}
 
 	return m, nil
+}
+
+// saveBuild persists the current build state (items, prices, configuration) to disk.
+func (m Model) saveBuild() {
+	if m.currentBuildName == "" {
+		return
+	}
+	sb := builds.SavedBuild{
+		Name:      m.currentBuildName,
+		PoBCode:   m.pendingPoB,
+		CreatedAt: time.Now(),
+		CachedResult: &builds.CachedPriceResult{
+			Gems:        m.gems,
+			Uniques:     m.uniques,
+			Rares:       m.rares,
+			DivinePrice: m.divinePrice,
+			League:      m.league,
+			PricedAt:    time.Now(),
+		},
+	}
+	_ = builds.SaveBuild(sb) // best-effort
 }
 
 // -- Main view update --
@@ -489,6 +550,34 @@ func (m Model) updateMainView(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		m.pobInput.Focus()
 		// Refresh saved builds
 		return m, tea.Batch(m.pobInput.Focus(), loadBuildsCmd())
+
+	case "s":
+		// Save current build state to disk
+		m.saveBuild()
+		if m.currentBuildName != "" {
+			m.statusMsg = "Build saved."
+		} else {
+			m.statusMsg = "No build name — nothing to save."
+		}
+
+	case "r":
+		// Refresh all prices with current item configuration
+		if m.pricerRef == nil || !m.pricerRef.TradeClient.StatsLoaded() {
+			m.statusMsg = "Pricer still initializing, please wait..."
+			return m, nil
+		}
+		m.view = viewLoading
+		m.loadingMsgs = []string{"Refreshing prices..."}
+		m.statusMsg = ""
+		return m, m.refreshPricingCmd()
+
+	case "L":
+		// Switch league
+		m.leagueInput.SetValue(m.league)
+		m.leagueInput.Focus()
+		m.view = viewLeagueInput
+		m.statusMsg = ""
+		return m, m.leagueInput.Focus()
 
 	case "up", "k":
 		m.cursor--
@@ -625,6 +714,10 @@ func (m Model) View() string {
 		return m.viewUniqueEditor()
 	case viewGemEditor:
 		return m.viewGemEditor()
+	case viewLeagueInput:
+		return m.viewLeagueInputView()
+	case viewQueryDump:
+		return m.viewQueryDumpView()
 	default:
 		return m.viewMainView()
 	}
@@ -681,7 +774,7 @@ func (m Model) viewMainView() string {
 		b.WriteString(helpStyle.Render(m.statusMsg))
 		b.WriteString("\n")
 	}
-	b.WriteString(helpStyle.Render(" [space] toggle  [a] all  [n] none  [e] edit item  [b] builds  [q] quit"))
+	b.WriteString(helpStyle.Render(" [space] toggle  [a] all  [n] none  [e] edit item  [s] save  [r] refresh  [L] league  [b] builds  [q] quit"))
 	b.WriteString("\n")
 
 	return b.String()
@@ -891,6 +984,55 @@ func (m Model) startPricingCmd(pobCode string) tea.Cmd {
 			DivinePrice: p.DivinePrice,
 			League:      league,
 			Pricer:      p,
+		}
+	}
+}
+
+// refreshPricingCmd returns a tea.Cmd that re-prices all items using the current
+// configuration (mod toggles, search levels, base type settings, etc.) without
+// re-parsing the PoB code. It re-initializes the pricer to get fresh ninja data
+// (updated divine price, unique prices, gem prices).
+func (m Model) refreshPricingCmd() tea.Cmd {
+	config := m.config
+	league := m.league
+	// Copy current item state so the closure is safe to run async
+	gems := make([]models.Gem, len(m.gems))
+	copy(gems, m.gems)
+	uniques := make([]models.Item, len(m.uniques))
+	copy(uniques, m.uniques)
+	rares := make([]models.Item, len(m.rares))
+	copy(rares, m.rares)
+
+	return func() tea.Msg {
+		// Create a fresh pricer to get updated ninja data
+		p := pricer.New(league)
+		p.MinValueMult = float64(config.MinValue) / 100.0
+
+		// Set up cache
+		if !config.NoCache && config.CacheTTL > 0 {
+			ttl := time.Duration(config.CacheTTL) * time.Minute
+			dc, err := cache.New("", ttl)
+			if err == nil {
+				p.TradeClient.SetCache(dc)
+			}
+		}
+
+		// Init (fetch fresh ninja data + trade stats)
+		err := p.Init(func(msg string) {})
+		if err != nil {
+			return RefreshDoneMsg{Err: fmt.Errorf("failed to initialize pricer: %w", err)}
+		}
+
+		// Re-price all items using current configuration
+		pricedGems := p.PriceGems(gems)
+		pricedUniques := p.PriceUniques(uniques)
+		pricedRares := p.PriceRares(rares, func(msg string) {})
+
+		return RefreshDoneMsg{
+			Gems:        pricedGems,
+			Uniques:     pricedUniques,
+			Rares:       pricedRares,
+			DivinePrice: p.DivinePrice,
 		}
 	}
 }

@@ -315,11 +315,16 @@ func (c *Client) SearchRareItem(item models.Item, minValueMult float64) (minPric
 	return minPrice, maxPrice, tradeURL, false, nil
 }
 
-// slotToCategory maps a PoB item slot name to a PoE Trade API category filter value.
+// SlotToCategory maps a PoB item slot name to a PoE Trade API category filter value.
 // This ensures trade searches are constrained to the correct item type (e.g., gloves
 // searches don't return quivers). For weapon slots, the base type is used to
 // disambiguate shields, quivers, and actual weapons.
-func slotToCategory(slot, baseType string) string {
+func SlotToCategory(slot, baseType string) string {
+	// Abyssal socket items are always abyss jewels, regardless of parent slot
+	if strings.Contains(slot, "Abyssal Socket") {
+		return "jewel.abyss"
+	}
+
 	switch slot {
 	case "Helmet":
 		return "armour.helmet"
@@ -342,6 +347,13 @@ func slotToCategory(slot, baseType string) string {
 		return "flask"
 	}
 	if strings.HasPrefix(slot, "Jewel") {
+		bt := strings.ToLower(baseType)
+		if strings.Contains(bt, "eye jewel") {
+			return "jewel.abyss"
+		}
+		if strings.Contains(bt, "cluster jewel") {
+			return "jewel.cluster"
+		}
 		return "jewel"
 	}
 	if strings.HasPrefix(slot, "Weapon") {
@@ -411,7 +423,11 @@ func (c *Client) buildRareQuery(item models.Item, minValueMult float64) (SearchQ
 						tf := TypeFilterValues{
 							Rarity: &FilterOption{Option: "nonunique"},
 						}
-						if cat := slotToCategory(item.Slot, item.BaseType); cat != "" {
+						cat := item.CategoryOverride
+						if cat == "" {
+							cat = SlotToCategory(item.Slot, item.BaseType)
+						}
+						if cat != "" {
 							tf.Category = &FilterOption{Option: cat}
 						}
 						return tf
@@ -433,6 +449,41 @@ func (c *Client) buildRareQuery(item models.Item, minValueMult float64) (SearchQ
 	}
 
 	return query, nil
+}
+
+// ModMatchResult holds the match result for a single mod against the trade API stat data.
+type ModMatchResult struct {
+	ModIndex int    // Index into item.Mods
+	StatID   string // Matched stat ID, empty if no match
+	Matched  bool
+}
+
+// MatchItemMods returns per-mod match results for display/debugging.
+// Only enabled mods are matched; disabled mods get Matched=false with empty StatID.
+func (c *Client) MatchItemMods(item models.Item) []ModMatchResult {
+	results := make([]ModMatchResult, len(item.Mods))
+	for i, mod := range item.Mods {
+		results[i].ModIndex = i
+		if !mod.Enabled {
+			continue
+		}
+		if c.statMatcher == nil {
+			continue
+		}
+		statID, found := c.statMatcher.MatchMod(mod.Text, string(mod.Type))
+		results[i].StatID = statID
+		results[i].Matched = found
+	}
+	return results
+}
+
+// BuildRareQueryJSON returns the JSON that would be sent to the trade API for debugging.
+func (c *Client) BuildRareQueryJSON(item models.Item, minValueMult float64) ([]byte, error) {
+	query, err := c.buildRareQuery(item, minValueMult)
+	if err != nil {
+		return nil, err
+	}
+	return json.MarshalIndent(query, "", "  ")
 }
 
 // executeSearch sends the query to the trade API and fetches prices.

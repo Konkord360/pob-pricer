@@ -266,6 +266,56 @@ func (m Model) viewLoadingView() string {
 	return b.String()
 }
 
+// -- League input update --
+
+func (m Model) updateLeagueInput(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
+	switch msg.String() {
+	case "ctrl+c":
+		return m, tea.Quit
+
+	case "esc":
+		// Cancel — back to main view
+		m.view = viewMain
+		return m, nil
+
+	case "enter":
+		league := strings.TrimSpace(m.leagueInput.Value())
+		if league == "" {
+			m.statusMsg = "League name cannot be empty."
+			return m, nil
+		}
+		m.league = league
+		m.view = viewMain
+		m.statusMsg = fmt.Sprintf("League set to %s. Pricer re-initializing... Press [r] to refresh prices.", league)
+		// Re-initialize the pricer for the new league in the background
+		return m, initPricerCmd(m.config, league)
+
+	default:
+		var cmd tea.Cmd
+		m.leagueInput, cmd = m.leagueInput.Update(msg)
+		return m, cmd
+	}
+}
+
+// -- League input view --
+
+func (m Model) viewLeagueInputView() string {
+	var b strings.Builder
+
+	title := titleStyle.Render(" Switch League ")
+	b.WriteString(title)
+	b.WriteString("\n\n")
+
+	b.WriteString(fmt.Sprintf("  Current league: %s\n\n", buildPickerStyle.Render(m.league)))
+	b.WriteString("  Enter new league name:\n")
+	b.WriteString(fmt.Sprintf("  %s\n", m.leagueInput.View()))
+	b.WriteString("\n")
+	b.WriteString(dimStyle.Render("  Press enter to confirm, esc to cancel."))
+	b.WriteString("\n")
+
+	return b.String()
+}
+
 // -- Helpers --
 
 func formatAge(d time.Duration) string {

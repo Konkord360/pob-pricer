@@ -12,7 +12,7 @@ import (
 )
 
 func main() {
-	leagueFlag := flag.String("league", "", "League name (auto-detected if not specified)")
+	leagueFlag := flag.String("league", "Standard", "League name (default: Standard)")
 	minValueFlag := flag.Int("min-value", 80, "Minimum value multiplier for rare item mod matching (0-100)")
 	cacheTTLFlag := flag.Int("cache-ttl", 60, "Cache TTL in minutes for trade API results (0 to disable)")
 	noCacheFlag := flag.Bool("no-cache", false, "Disable trade API result caching")
