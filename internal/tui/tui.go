@@ -97,6 +97,7 @@ type viewMode int
 const (
 	viewBuildPicker viewMode = iota
 	viewBuildName
+	viewLoadoutPicker
 	viewLoading
 	viewMain
 	viewModEditor
@@ -172,6 +173,16 @@ type PricerReadyMsg struct {
 	Err    error
 }
 
+// PoBDecodedMsg is sent after decoding a PoB export and extracting set metadata.
+type PoBDecodedMsg struct {
+	XML            string
+	ItemSets       []pob.SetInfo
+	SkillSets      []pob.SetInfo
+	ActiveItemSet  int
+	ActiveSkillSet int
+	Err            error
+}
+
 // RefreshDoneMsg is sent when a price refresh completes (re-prices all items
 // using current configuration without re-parsing the PoB code).
 type RefreshDoneMsg struct {
@@ -241,6 +252,16 @@ type Model struct {
 	leagueInput      textinput.Model
 	pendingPoB       string
 	currentBuildName string
+
+	// Loadout picker state
+	decodedXML       string        // stored after decode so re-parse is free
+	availItemSets    []pob.SetInfo // item sets from the PoB export
+	availSkillSets   []pob.SetInfo // skill sets from the PoB export
+	activeItemSetID  int           // selected item set ID
+	activeSkillSetID int           // selected skill set ID
+	loadoutCursor    int           // 0 = gear row, 1 = skill row
+	loadoutItemIdx   int           // index into availItemSets
+	loadoutSkillIdx  int           // index into availSkillSets
 
 	// Loading state
 	loadingMsgs []string
@@ -378,6 +399,54 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		return m, nil
 
+	case PoBDecodedMsg:
+		if msg.Err != nil {
+			m.loadingMsgs = append(m.loadingMsgs, fmt.Sprintf("Error: %s", msg.Err.Error()))
+			m.statusMsg = msg.Err.Error()
+			m.view = viewBuildPicker
+			m.pobInput.Focus()
+			return m, m.pobInput.Focus()
+		}
+		m.decodedXML = msg.XML
+		m.availItemSets = msg.ItemSets
+		m.availSkillSets = msg.SkillSets
+		m.activeItemSetID = msg.ActiveItemSet
+		m.activeSkillSetID = msg.ActiveSkillSet
+
+		// If single loadout (or no sets), skip picker
+		if len(m.availItemSets) <= 1 && len(m.availSkillSets) <= 1 {
+			// Auto-select the only set (or default)
+			if len(m.availItemSets) == 1 {
+				m.activeItemSetID = m.availItemSets[0].ID
+			}
+			if len(m.availSkillSets) == 1 {
+				m.activeSkillSetID = m.availSkillSets[0].ID
+			}
+			m.loadingMsgs = []string{"Starting pricing..."}
+			m.view = viewLoading
+			return m, m.startPricingFromXMLCmd()
+		}
+
+		// Multiple sets — show the loadout picker
+		// Set initial indices to match the active set IDs
+		m.loadoutItemIdx = 0
+		for i, s := range m.availItemSets {
+			if s.ID == m.activeItemSetID {
+				m.loadoutItemIdx = i
+				break
+			}
+		}
+		m.loadoutSkillIdx = 0
+		for i, s := range m.availSkillSets {
+			if s.ID == m.activeSkillSetID {
+				m.loadoutSkillIdx = i
+				break
+			}
+		}
+		m.loadoutCursor = 0
+		m.view = viewLoadoutPicker
+		return m, nil
+
 	case autoSubmitPoBMsg:
 		m.pendingPoB = strings.TrimSpace(msg.code)
 		m.view = viewBuildName
@@ -478,6 +547,8 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			return m.updateBuildPicker(msg)
 		case viewBuildName:
 			return m.updateBuildName(msg)
+		case viewLoadoutPicker:
+			return m.updateLoadoutPicker(msg)
 		case viewLoading:
 			return m.updateLoading(msg)
 		case viewModEditor:
@@ -520,9 +591,11 @@ func (m Model) saveBuild() {
 		return
 	}
 	sb := builds.SavedBuild{
-		Name:      m.currentBuildName,
-		PoBCode:   m.pendingPoB,
-		CreatedAt: time.Now(),
+		Name:             m.currentBuildName,
+		PoBCode:          m.pendingPoB,
+		CreatedAt:        time.Now(),
+		ActiveItemSetID:  m.activeItemSetID,
+		ActiveSkillSetID: m.activeSkillSetID,
 		CachedResult: &builds.CachedPriceResult{
 			Gems:        m.gems,
 			Uniques:     m.uniques,
@@ -706,6 +779,8 @@ func (m Model) View() string {
 		return m.viewBuildPickerView()
 	case viewBuildName:
 		return m.viewBuildNameView()
+	case viewLoadoutPicker:
+		return m.viewLoadoutPickerView()
 	case viewLoading:
 		return m.viewLoadingView()
 	case viewModEditor:
@@ -731,7 +806,17 @@ func (m Model) viewMainView() string {
 	if m.currentBuildName != "" {
 		buildInfo = fmt.Sprintf("  Build: %s", m.currentBuildName)
 	}
-	title := titleStyle.Render(fmt.Sprintf(" PoB Build Pricer   League: %s%s ", m.league, buildInfo))
+	// Show active loadout name when there are multiple sets
+	loadoutInfo := ""
+	if len(m.availItemSets) > 1 {
+		for _, s := range m.availItemSets {
+			if s.ID == m.activeItemSetID {
+				loadoutInfo = fmt.Sprintf("  Loadout: %s", s.Title)
+				break
+			}
+		}
+	}
+	title := titleStyle.Render(fmt.Sprintf(" PoB Build Pricer   League: %s%s%s ", m.league, buildInfo, loadoutInfo))
 	b.WriteString(title)
 	b.WriteString("\n\n")
 
@@ -913,9 +998,108 @@ func (m Model) renderMainLine(item listItem, isCursor bool, totals models.PriceR
 
 // -- Pricing command --
 
-// startPricingCmd returns a tea.Cmd that runs the full pricing pipeline async.
+// decodePoBCmd returns a tea.Cmd that decodes the PoB export and extracts
+// item/skill set metadata. The result arrives as a PoBDecodedMsg.
+func decodePoBCmd(pobCode string) tea.Cmd {
+	return func() tea.Msg {
+		xmlData, err := pob.Decode(pobCode)
+		if err != nil {
+			return PoBDecodedMsg{Err: fmt.Errorf("failed to decode PoB: %w", err)}
+		}
+		itemSets, activeItem, err := pob.ExtractItemSets(xmlData)
+		if err != nil {
+			return PoBDecodedMsg{Err: fmt.Errorf("failed to extract item sets: %w", err)}
+		}
+		skillSets, activeSkill, err := pob.ExtractSkillSets(xmlData)
+		if err != nil {
+			return PoBDecodedMsg{Err: fmt.Errorf("failed to extract skill sets: %w", err)}
+		}
+		return PoBDecodedMsg{
+			XML:            xmlData,
+			ItemSets:       itemSets,
+			SkillSets:      skillSets,
+			ActiveItemSet:  activeItem,
+			ActiveSkillSet: activeSkill,
+		}
+	}
+}
+
+// startPricingFromXMLCmd returns a tea.Cmd that runs the full pricing pipeline
+// using the already-decoded XML and the selected item/skill set IDs stored on
+// the model. This is the primary path after the loadout picker.
+func (m Model) startPricingFromXMLCmd() tea.Cmd {
+	config := m.config
+	xmlData := m.decodedXML
+	itemSetID := m.activeItemSetID
+	skillSetID := m.activeSkillSetID
+	return func() tea.Msg {
+		// Parse items and gems with the selected set IDs
+		items, err := pob.ParseItems(xmlData, itemSetID)
+		if err != nil {
+			return PricingDoneMsg{Err: fmt.Errorf("failed to parse items: %w", err)}
+		}
+
+		gems, err := pob.ParseGems(xmlData, skillSetID)
+		if err != nil {
+			return PricingDoneMsg{Err: fmt.Errorf("failed to parse gems: %w", err)}
+		}
+
+		// Filter and classify
+		gems = pricer.FilterGems(gems)
+		uniques, rares := pricer.ClassifyItems(items)
+
+		// Detect league
+		league := config.League
+		if league == "" {
+			tc := pricer.New("") // temp pricer for league detection
+			detected, err := tc.TradeClient.DetectChallengeLeague()
+			if err != nil {
+				return PricingDoneMsg{Err: fmt.Errorf("failed to detect league: %w", err)}
+			}
+			league = detected
+		}
+
+		// Initialize pricer
+		p := pricer.New(league)
+		p.MinValueMult = float64(config.MinValue) / 100.0
+
+		// Set up cache
+		if !config.NoCache && config.CacheTTL > 0 {
+			ttl := time.Duration(config.CacheTTL) * time.Minute
+			dc, err := cache.New("", ttl)
+			if err == nil {
+				p.TradeClient.SetCache(dc)
+			}
+		}
+
+		// Init (fetch ninja data + trade stats)
+		err = p.Init(func(msg string) {})
+		if err != nil {
+			return PricingDoneMsg{Err: fmt.Errorf("failed to initialize pricer: %w", err)}
+		}
+
+		// Price all items
+		pricedGems := p.PriceGems(gems)
+		pricedUniques := p.PriceUniques(uniques)
+		pricedRares := p.PriceRares(rares, func(msg string) {})
+
+		return PricingDoneMsg{
+			Gems:        pricedGems,
+			Uniques:     pricedUniques,
+			Rares:       pricedRares,
+			DivinePrice: p.DivinePrice,
+			League:      league,
+			Pricer:      p,
+		}
+	}
+}
+
+// startPricingCmd returns a tea.Cmd that decodes and prices a build from its
+// PoB code. Used when re-pricing a saved build (set IDs are taken from the model).
 func (m Model) startPricingCmd(pobCode string) tea.Cmd {
 	config := m.config
+	itemSetID := m.activeItemSetID
+	skillSetID := m.activeSkillSetID
 	return func() tea.Msg {
 		// Decode PoB
 		xmlData, err := pob.Decode(pobCode)
@@ -923,13 +1107,13 @@ func (m Model) startPricingCmd(pobCode string) tea.Cmd {
 			return PricingDoneMsg{Err: fmt.Errorf("failed to decode PoB: %w", err)}
 		}
 
-		// Parse items and gems
-		items, err := pob.ParseItems(xmlData)
+		// Parse items and gems with the selected set IDs
+		items, err := pob.ParseItems(xmlData, itemSetID)
 		if err != nil {
 			return PricingDoneMsg{Err: fmt.Errorf("failed to parse items: %w", err)}
 		}
 
-		gems, err := pob.ParseGems(xmlData)
+		gems, err := pob.ParseGems(xmlData, skillSetID)
 		if err != nil {
 			return PricingDoneMsg{Err: fmt.Errorf("failed to parse gems: %w", err)}
 		}

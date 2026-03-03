@@ -15,10 +15,12 @@ import (
 
 // SavedBuild represents a build saved to disk.
 type SavedBuild struct {
-	Name         string             `json:"name"`
-	PoBCode      string             `json:"pob_code"`
-	CreatedAt    time.Time          `json:"created_at"`
-	CachedResult *CachedPriceResult `json:"cached_result,omitempty"`
+	Name             string             `json:"name"`
+	PoBCode          string             `json:"pob_code"`
+	CreatedAt        time.Time          `json:"created_at"`
+	ActiveItemSetID  int                `json:"active_item_set_id,omitempty"`
+	ActiveSkillSetID int                `json:"active_skill_set_id,omitempty"`
+	CachedResult     *CachedPriceResult `json:"cached_result,omitempty"`
 }
 
 // CachedPriceResult holds cached pricing data for a build.

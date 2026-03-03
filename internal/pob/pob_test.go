@@ -52,8 +52,8 @@ Implicits: 0
 	</Skills>
 </PathOfBuilding>`
 
-	// Test ParseItems
-	items, err := ParseItems(xmlData)
+	// Test ParseItems (0 = use activeItemSet from XML)
+	items, err := ParseItems(xmlData, 0)
 	if err != nil {
 		t.Fatalf("ParseItems failed: %v", err)
 	}
@@ -131,8 +131,8 @@ Implicits: 0
 		t.Errorf("Expected no slot for unequipped item, got '%s'", simple.Slot)
 	}
 
-	// Test ParseGems
-	gems, err := ParseGems(xmlData)
+	// Test ParseGems (0 = use activeSkillSet from XML)
+	gems, err := ParseGems(xmlData, 0)
 	if err != nil {
 		t.Fatalf("ParseGems failed: %v", err)
 	}
@@ -183,7 +183,7 @@ Gain 20% of Physical Damage as Extra Chaos Damage during effect
 	<Skills></Skills>
 </PathOfBuilding>`
 
-	items, err := ParseItems(xmlData)
+	items, err := ParseItems(xmlData, 0)
 	if err != nil {
 		t.Fatalf("ParseItems failed: %v", err)
 	}
@@ -220,5 +220,178 @@ func TestDecodeUrlSafeBase64(t *testing.T) {
 	_, err = Decode("")
 	if err == nil {
 		t.Error("Expected error for empty input")
+	}
+}
+
+func TestMultipleItemSetsAndSkillSets(t *testing.T) {
+	xmlData := `<?xml version="1.0" encoding="UTF-8"?>
+<PathOfBuilding>
+	<Items activeItemSet="2">
+		<Item id="1">
+Rarity: UNIQUE
+Headhunter
+Leather Belt
+Implicits: 1
++40 to maximum Life
+		</Item>
+		<Item id="2">
+Rarity: UNIQUE
+Mageblood
+Heavy Belt
+Implicits: 1
++28 to Strength
+		</Item>
+		<Item id="3">
+Rarity: RARE
+Havoc Veil
+Vaal Regalia
+Implicits: 0
++97 to maximum Life
+		</Item>
+		<ItemSet id="1" title="Leveling">
+			<Slot name="Belt" itemId="1"/>
+		</ItemSet>
+		<ItemSet id="2" title="Endgame">
+			<Slot name="Belt" itemId="2"/>
+			<Slot name="Body Armour" itemId="3"/>
+		</ItemSet>
+	</Items>
+	<Skills activeSkillSet="2">
+		<SkillSet id="1" title="Leveling">
+			<Skill enabled="true" slot="Body Armour">
+				<Gem nameSpec="Spark" level="20" quality="20" qualityId="Default" enabled="true"/>
+			</Skill>
+		</SkillSet>
+		<SkillSet id="2" title="Endgame">
+			<Skill enabled="true" slot="Body Armour">
+				<Gem nameSpec="Cyclone" level="21" quality="23" qualityId="Default" enabled="true"/>
+				<Gem nameSpec="Brutality Support" level="20" quality="20" qualityId="Default" enabled="true"/>
+			</Skill>
+		</SkillSet>
+	</Skills>
+</PathOfBuilding>`
+
+	// -- ExtractItemSets --
+	itemSets, activeItemSet, err := ExtractItemSets(xmlData)
+	if err != nil {
+		t.Fatalf("ExtractItemSets failed: %v", err)
+	}
+	if len(itemSets) != 2 {
+		t.Fatalf("Expected 2 item sets, got %d", len(itemSets))
+	}
+	if activeItemSet != 2 {
+		t.Errorf("Expected activeItemSet=2, got %d", activeItemSet)
+	}
+	if itemSets[0].Title != "Leveling" {
+		t.Errorf("Expected first item set title 'Leveling', got '%s'", itemSets[0].Title)
+	}
+	if itemSets[1].Title != "Endgame" {
+		t.Errorf("Expected second item set title 'Endgame', got '%s'", itemSets[1].Title)
+	}
+
+	// -- ExtractSkillSets --
+	skillSets, activeSkillSet, err := ExtractSkillSets(xmlData)
+	if err != nil {
+		t.Fatalf("ExtractSkillSets failed: %v", err)
+	}
+	if len(skillSets) != 2 {
+		t.Fatalf("Expected 2 skill sets, got %d", len(skillSets))
+	}
+	if activeSkillSet != 2 {
+		t.Errorf("Expected activeSkillSet=2, got %d", activeSkillSet)
+	}
+
+	// -- ParseItems with specific set --
+	// Set 1 (Leveling): only Belt equipped
+	items1, err := ParseItems(xmlData, 1)
+	if err != nil {
+		t.Fatalf("ParseItems(set 1) failed: %v", err)
+	}
+	beltCount := 0
+	bodyCount := 0
+	for _, it := range items1 {
+		if it.Slot == "Belt" {
+			beltCount++
+		}
+		if it.Slot == "Body Armour" {
+			bodyCount++
+		}
+	}
+	if beltCount != 1 {
+		t.Errorf("Set 1: expected 1 Belt slot, got %d", beltCount)
+	}
+	if bodyCount != 0 {
+		t.Errorf("Set 1: expected 0 Body Armour slots, got %d", bodyCount)
+	}
+
+	// Set 2 (Endgame): Belt + Body Armour equipped
+	items2, err := ParseItems(xmlData, 2)
+	if err != nil {
+		t.Fatalf("ParseItems(set 2) failed: %v", err)
+	}
+	beltCount = 0
+	bodyCount = 0
+	for _, it := range items2 {
+		if it.Slot == "Belt" {
+			beltCount++
+		}
+		if it.Slot == "Body Armour" {
+			bodyCount++
+		}
+	}
+	if beltCount != 1 {
+		t.Errorf("Set 2: expected 1 Belt slot, got %d", beltCount)
+	}
+	if bodyCount != 1 {
+		t.Errorf("Set 2: expected 1 Body Armour slot, got %d", bodyCount)
+	}
+
+	// Set 0 (default) should use activeItemSet=2
+	items0, err := ParseItems(xmlData, 0)
+	if err != nil {
+		t.Fatalf("ParseItems(set 0) failed: %v", err)
+	}
+	bodyCount = 0
+	for _, it := range items0 {
+		if it.Slot == "Body Armour" {
+			bodyCount++
+		}
+	}
+	if bodyCount != 1 {
+		t.Errorf("Set 0 (default=2): expected 1 Body Armour slot, got %d", bodyCount)
+	}
+
+	// -- ParseGems with specific set --
+	// Set 1 (Leveling): only Spark
+	gems1, err := ParseGems(xmlData, 1)
+	if err != nil {
+		t.Fatalf("ParseGems(set 1) failed: %v", err)
+	}
+	if len(gems1) != 1 {
+		t.Fatalf("Set 1: expected 1 gem, got %d", len(gems1))
+	}
+	if gems1[0].Name != "Spark" {
+		t.Errorf("Set 1: expected gem 'Spark', got '%s'", gems1[0].Name)
+	}
+
+	// Set 2 (Endgame): Cyclone + Brutality
+	gems2, err := ParseGems(xmlData, 2)
+	if err != nil {
+		t.Fatalf("ParseGems(set 2) failed: %v", err)
+	}
+	if len(gems2) != 2 {
+		t.Fatalf("Set 2: expected 2 gems, got %d", len(gems2))
+	}
+	if gems2[0].Name != "Cyclone" {
+		t.Errorf("Set 2: expected first gem 'Cyclone', got '%s'", gems2[0].Name)
+	}
+
+	// Set 0 (default) should use activeSkillSet=2
+	gems0, err := ParseGems(xmlData, 0)
+	if err != nil {
+		t.Fatalf("ParseGems(set 0) failed: %v", err)
+	}
+	if len(gems0) != 2 {
+		t.Fatalf("Set 0 (default=2): expected 2 gems, got %d", len(gems0))
 	}
 }

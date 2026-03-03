@@ -50,6 +50,8 @@ func (m Model) updateBuildPicker(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 				m.league = sb.CachedResult.League
 				m.currentBuildName = sb.Name
 				m.pendingPoB = sb.PoBCode
+				m.activeItemSetID = sb.ActiveItemSetID
+				m.activeSkillSetID = sb.ActiveSkillSetID
 				m.pricerRef = pricer.New(m.league) // minimal pricer for editors (view only)
 				m.buildFlatList()
 				m.cursor = 0
@@ -62,6 +64,8 @@ func (m Model) updateBuildPicker(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 			// No cache — re-price
 			m.pendingPoB = sb.PoBCode
 			m.currentBuildName = sb.Name
+			m.activeItemSetID = sb.ActiveItemSetID
+			m.activeSkillSetID = sb.ActiveSkillSetID
 			m.loadingMsgs = []string{"Starting pricing..."}
 			m.view = viewLoading
 			return m, m.startPricingCmd(sb.PoBCode)
@@ -86,6 +90,8 @@ func (m Model) updateBuildPicker(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 			sb := m.savedBuilds[m.buildCursor]
 			m.pendingPoB = sb.PoBCode
 			m.currentBuildName = sb.Name
+			m.activeItemSetID = sb.ActiveItemSetID
+			m.activeSkillSetID = sb.ActiveSkillSetID
 			m.loadingMsgs = []string{"Re-pricing build..."}
 			m.view = viewLoading
 			return m, m.startPricingCmd(sb.PoBCode)
@@ -142,9 +148,9 @@ func (m Model) updateBuildName(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 			name = fmt.Sprintf("Build %s", time.Now().Format("Jan 2 15:04"))
 		}
 		m.currentBuildName = name
-		m.loadingMsgs = []string{"Decoding PoB export...", "Starting pricing..."}
+		m.loadingMsgs = []string{"Decoding PoB export..."}
 		m.view = viewLoading
-		return m, m.startPricingCmd(m.pendingPoB)
+		return m, decodePoBCmd(m.pendingPoB)
 
 	default:
 		var cmd tea.Cmd
@@ -261,6 +267,117 @@ func (m Model) viewLoadingView() string {
 
 	b.WriteString("\n")
 	b.WriteString(dimStyle.Render("  Please wait... this may take a moment for rare items."))
+	b.WriteString("\n")
+
+	return b.String()
+}
+
+// -- Loadout picker update --
+
+func (m Model) updateLoadoutPicker(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
+	switch msg.String() {
+	case "ctrl+c":
+		return m, tea.Quit
+
+	case "esc":
+		// Cancel — back to build picker
+		m.view = viewBuildPicker
+		m.decodedXML = ""
+		m.pobInput.Focus()
+		return m, m.pobInput.Focus()
+
+	case "up", "k":
+		if m.loadoutCursor > 0 {
+			m.loadoutCursor--
+		}
+		return m, nil
+
+	case "down", "j":
+		maxRow := 0
+		if len(m.availSkillSets) > 0 {
+			maxRow = 1
+		}
+		if m.loadoutCursor < maxRow {
+			m.loadoutCursor++
+		}
+		return m, nil
+
+	case "left", "h":
+		if m.loadoutCursor == 0 && len(m.availItemSets) > 0 {
+			m.loadoutItemIdx--
+			if m.loadoutItemIdx < 0 {
+				m.loadoutItemIdx = len(m.availItemSets) - 1
+			}
+			m.activeItemSetID = m.availItemSets[m.loadoutItemIdx].ID
+		} else if m.loadoutCursor == 1 && len(m.availSkillSets) > 0 {
+			m.loadoutSkillIdx--
+			if m.loadoutSkillIdx < 0 {
+				m.loadoutSkillIdx = len(m.availSkillSets) - 1
+			}
+			m.activeSkillSetID = m.availSkillSets[m.loadoutSkillIdx].ID
+		}
+		return m, nil
+
+	case "right", "l":
+		if m.loadoutCursor == 0 && len(m.availItemSets) > 0 {
+			m.loadoutItemIdx++
+			if m.loadoutItemIdx >= len(m.availItemSets) {
+				m.loadoutItemIdx = 0
+			}
+			m.activeItemSetID = m.availItemSets[m.loadoutItemIdx].ID
+		} else if m.loadoutCursor == 1 && len(m.availSkillSets) > 0 {
+			m.loadoutSkillIdx++
+			if m.loadoutSkillIdx >= len(m.availSkillSets) {
+				m.loadoutSkillIdx = 0
+			}
+			m.activeSkillSetID = m.availSkillSets[m.loadoutSkillIdx].ID
+		}
+		return m, nil
+
+	case "enter":
+		// Confirm selection — proceed to pricing
+		m.loadingMsgs = []string{"Starting pricing..."}
+		m.view = viewLoading
+		return m, m.startPricingFromXMLCmd()
+	}
+	return m, nil
+}
+
+// -- Loadout picker view --
+
+func (m Model) viewLoadoutPickerView() string {
+	var b strings.Builder
+
+	title := titleStyle.Render(" Select Loadout ")
+	b.WriteString(title)
+	b.WriteString("\n\n")
+
+	// Gear set row
+	if len(m.availItemSets) > 0 {
+		cursor := "  "
+		if m.loadoutCursor == 0 {
+			cursor = cursorStyle.Render("> ")
+		}
+		setName := m.availItemSets[m.loadoutItemIdx].Title
+		label := fmt.Sprintf("Gear Set:  [< %s >]", setName)
+		countInfo := dimStyle.Render(fmt.Sprintf("  (%d/%d)", m.loadoutItemIdx+1, len(m.availItemSets)))
+		b.WriteString(fmt.Sprintf("  %s%s%s\n", cursor, buildPickerStyle.Render(label), countInfo))
+	}
+
+	// Skill set row
+	if len(m.availSkillSets) > 0 {
+		cursor := "  "
+		if m.loadoutCursor == 1 {
+			cursor = cursorStyle.Render("> ")
+		}
+		setName := m.availSkillSets[m.loadoutSkillIdx].Title
+		label := fmt.Sprintf("Skill Set: [< %s >]", setName)
+		countInfo := dimStyle.Render(fmt.Sprintf("  (%d/%d)", m.loadoutSkillIdx+1, len(m.availSkillSets)))
+		b.WriteString(fmt.Sprintf("  %s%s%s\n", cursor, buildPickerStyle.Render(label), countInfo))
+	}
+
+	b.WriteString("\n")
+	b.WriteString(dimStyle.Render("  Use left/right to cycle sets, enter to confirm, esc to cancel."))
 	b.WriteString("\n")
 
 	return b.String()

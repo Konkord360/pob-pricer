@@ -41,6 +41,30 @@ type xmlSlot struct {
 	Active string `xml:"active,attr"`
 }
 
+// SetInfo describes an item set or skill set extracted from a PoB export.
+type SetInfo struct {
+	ID    int
+	Title string
+}
+
+// ExtractItemSets parses the XML and returns the available item sets together
+// with the active item set ID stored in the build.
+func ExtractItemSets(xmlData string) ([]SetInfo, int, error) {
+	var p xmlPathOfBuilding
+	if err := xml.Unmarshal([]byte(xmlData), &p); err != nil {
+		return nil, 0, fmt.Errorf("xml unmarshal failed: %w", err)
+	}
+	var sets []SetInfo
+	for _, is := range p.Items.ItemSets {
+		title := is.Title
+		if title == "" {
+			title = fmt.Sprintf("Set %d", is.ID)
+		}
+		sets = append(sets, SetInfo{ID: is.ID, Title: title})
+	}
+	return sets, p.Items.ActiveItemSet, nil
+}
+
 // pobTagRegex matches PoB-specific inline tags like {variant:1,2}, {crafted}, {fractured}, etc.
 var pobTagRegex = regexp.MustCompile(`\{[^}]+\}`)
 
@@ -48,19 +72,44 @@ var pobTagRegex = regexp.MustCompile(`\{[^}]+\}`)
 var numberRegex = regexp.MustCompile(`[-+]?\d+\.?\d*`)
 
 // ParseItems parses the <Items> section from PoB XML and returns a slice of Item models.
-func ParseItems(xmlData string) ([]models.Item, error) {
+// itemSetID selects which item set to use for slot mapping. If 0, the build's
+// activeItemSet is used. If that is also 0, the first item set is used.
+func ParseItems(xmlData string, itemSetID int) ([]models.Item, error) {
 	var pob xmlPathOfBuilding
 	if err := xml.Unmarshal([]byte(xmlData), &pob); err != nil {
 		return nil, fmt.Errorf("xml unmarshal failed: %w", err)
 	}
 
-	// Build slot map: itemID -> slot name
-	// Use the first item set (or the active one)
+	// Resolve which item set to use
+	targetID := itemSetID
+	if targetID == 0 {
+		targetID = pob.Items.ActiveItemSet
+	}
+
+	// Build slot map from the selected item set only
 	slotMap := make(map[int]string)
+	found := false
 	for _, itemSet := range pob.Items.ItemSets {
+		if targetID > 0 && itemSet.ID != targetID {
+			continue
+		}
+		// Use this set (first match or explicit match)
 		for _, slot := range itemSet.Slots {
 			if slot.ItemID > 0 {
 				slotMap[slot.ItemID] = slot.Name
+			}
+		}
+		found = true
+		break
+	}
+
+	// Fallback: if no matching set found, use all sets (legacy behavior)
+	if !found {
+		for _, itemSet := range pob.Items.ItemSets {
+			for _, slot := range itemSet.Slots {
+				if slot.ItemID > 0 {
+					slotMap[slot.ItemID] = slot.Name
+				}
 			}
 		}
 	}
